@@ -56,6 +56,8 @@ import {
   type EngineeringIoDescribeDeviceResult,
   type EngineeringIoDescribeTerminalResult,
   type EngineeringIoListTopologyResult,
+  type EngineeringTcListIoLinksInput,
+  type EngineeringTcListIoLinksResult,
   type EngineeringIssueSeverity,
   type EngineeringOutputChannel,
   type EngineeringOutputReadResult,
@@ -65,6 +67,8 @@ import {
   type EngineeringPlcLibrarySummary,
   type EngineeringPlcListLibrariesResult,
   type EngineeringPlcListPousResult,
+  type EngineeringPlcListTasksInput,
+  type EngineeringPlcListTasksResult,
   type EngineeringPlcObjectKind,
   type EngineeringPlcReadPouResult,
   type EngineeringPlcSearchCodeResult,
@@ -333,6 +337,8 @@ export interface TwinCatAdsOperations {
   ioDescribeTerminal(
     input: IoDescribeTerminalInput,
   ): EngineeringIoDescribeTerminalResult;
+  plcListTasks(input?: EngineeringPlcListTasksInput): EngineeringPlcListTasksResult;
+  tcListIoLinks(input?: EngineeringTcListIoLinksInput): EngineeringTcListIoLinksResult;
   plcListPous(input?: PlcListPousInput): EngineeringPlcListPousResult;
   plcReadPou(input: PlcReadPouInput): EngineeringPlcReadPouResult;
   plcSearchCode(input: PlcSearchCodeInput): EngineeringPlcSearchCodeResult;
@@ -430,6 +436,8 @@ export function createTwinCatAdsRuntime(
     ioListTopology: (input = {}) => engineering.ioListTopology(input),
     ioDescribeDevice: (input) => engineering.ioDescribeDevice(input),
     ioDescribeTerminal: (input) => engineering.ioDescribeTerminal(input),
+    plcListTasks: (input = {}) => engineering.plcListTasks(input),
+    tcListIoLinks: (input = {}) => engineering.tcListIoLinks(input),
     plcListPous: (input = {}) => engineering.plcListPous(input),
     plcReadPou: (input) => engineering.plcReadPou(input),
     plcSearchCode: (input) => engineering.plcSearchCode(input),

@@ -452,6 +452,13 @@ const ioListTopologyInputSchema = z
     project: z.string().trim().min(1).optional(),
   })
   .strict();
+const tcListIoLinksInputSchema = ioListTopologyInputSchema.extend({
+  symbol: z.string().max(256).trim().optional(),
+  device: z.string().max(256).trim().optional(),
+  direction: z.enum(["all", "input", "output"]).optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+}).strict();
+const plcListTasksInputSchema = ioListTopologyInputSchema;
 const ioDescribeDeviceInputSchema = z
   .object({
     device: z.string().trim().min(1, "I/O device must not be empty."),
@@ -1194,6 +1201,15 @@ export function createMcpToolDefinitions(
         runtime.ioListTopology(input),
     },
     {
+      name: "tc_list_io_links",
+      title: "List Saved TwinCAT I/O Links",
+      description: "Read saved TwinCAT I/O mappings, with optional PLC symbol, device, and direction filters.",
+      inputSchema: tcListIoLinksInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      execute: async (input: z.infer<typeof tcListIoLinksInputSchema>) =>
+        runtime.tcListIoLinks(input),
+    },
+    {
       name: "io_describe_device",
       title: "I/O Describe Device",
       description:
@@ -1220,6 +1236,15 @@ export function createMcpToolDefinitions(
             ? { terminal: input.terminal }
             : { terminal: input.terminal, project: input.project },
         ),
+    },
+    {
+      name: "plc_list_tasks",
+      title: "List Saved PLC Tasks",
+      description: "Read saved task settings, ordered PLC program calls, and identifiable PLC instance assignments.",
+      inputSchema: plcListTasksInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      execute: async (input: z.infer<typeof plcListTasksInputSchema>) =>
+        runtime.plcListTasks(input),
     },
     {
       name: "plc_list_pous",

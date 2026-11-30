@@ -148,6 +148,15 @@ lists report unavailable; `tc_error_context` can return bounded saved-file text.
 Editor state remains unknown. See [Engineering Backends](../../docs/engineering-backends.md)
 for the complete distinction from the bound child.
 
+- `plc_list_tasks` lists up to 200 saved task definitions for an optional
+  project, including cycle times, ordered program calls, and identifiable PLC
+  instance assignments.
+- `tc_list_io_links` lists saved I/O mappings with optional project, symbol,
+  device, and direction filters. It returns up to 100 matches by default and
+  accepts a limit from 1 to 200.
+- `io_list_topology`, `io_describe_device`, and `io_describe_terminal` follow
+  external TwinCAT I/O items within the configured project or solution.
+
 Connection:
 
 - `ads_connect`

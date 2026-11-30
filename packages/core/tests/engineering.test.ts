@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -173,6 +173,244 @@ describe("engineering project context", () => {
         terminal: "Term 2 (EL1008)",
       });
       expect(describedTerminal.terminal.comment).toBe("Digital inputs");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("attaches split TwinCAT 3.1 EtherCAT devices and boxes at their reference sites", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-split-io-"));
+    try {
+      const projectPath = join(root, "Machine.tsproj");
+      const deviceName = "Device 1 (EtherCAT)";
+      const couplerName = "Term 1 (EK1100)";
+      const ioDir = join(root, "_Config", "IO");
+      const deviceDir = join(ioDir, deviceName);
+      const couplerDir = join(deviceDir, couplerName);
+      mkdirSync(couplerDir, { recursive: true });
+      writeFileSync(projectPath, `<TcSmProject TcVersion="3.1.4024.22"><Project><Io>
+        <Device File="${deviceName}.xti" Id="1"/>
+      </Io></Project></TcSmProject>`);
+      writeFileSync(join(ioDir, deviceName + ".xti"), `<TcSmItem ClassName="CDevEtherCAT"><Device Id="1" DevType="111">
+        <Name>__FILENAME__</Name><Box File="${couplerName}.xti" Id="1"/>
+      </Device></TcSmItem>`);
+      writeFileSync(join(deviceDir, couplerName + ".xti"), `<TcSmItem ClassName="CFlbTermDef"><Box Id="1">
+        <Name>__FILENAME__</Name>
+        <Box File="Term 2 (EL1008).xti" Id="2"><EtherCAT PortABoxInfo="#x01000001"/></Box>
+        <Box File="Term 3 (EL2008).xti" Id="3"/>
+      </Box></TcSmItem>`);
+      const inputPath = join(couplerDir, "Term 2 (EL1008).xti");
+      writeFileSync(inputPath, `<TcSmItem><Box Id="2"><Name>__FILENAME__</Name><Comment>Digital inputs</Comment>
+        <EtherCAT Type="EL1008 Digital Input" ProductCode="#x03f03052">
+          <Pdo Name="Channel 1" Index="#x1a00" SyncMan="0"><Entry Name="Input" Index="#x6000"><Type>BIT</Type></Entry></Pdo>
+        </EtherCAT>
+      </Box></TcSmItem>`);
+      writeFileSync(join(couplerDir, "Term 3 (EL2008).xti"), `<TcSmItem><Box Id="3"><Name>__FILENAME__</Name>
+        <EtherCAT Type="EL2008 Digital Output">
+          <Pdo Name="Channel 1" Index="#x1600"><Entry Name="Output" Index="#x7000"><Type>BIT</Type></Entry></Pdo>
+        </EtherCAT>
+      </Box></TcSmItem>`);
+
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: projectPath }],
+      });
+
+      const { devices, count } = engineering.ioListTopology();
+      expect(count).toBe(1);
+      expect(devices[0]).toMatchObject({
+        name: deviceName, boxCount: 1, terminalCount: 2, boxes: [{ name: couplerName }],
+        terminals: [{ name: "Term 2 (EL1008)" }, { name: "Term 3 (EL2008)" }],
+      });
+      expect(engineering.ioDescribeDevice({ device: deviceName }).device).toEqual(devices[0]);
+      const { terminal } = engineering.ioDescribeTerminal({ terminal: "Term 2 (EL1008)" });
+      expect(terminal).toMatchObject({
+        comment: "Digital inputs", sourceFile: inputPath,
+        channels: [{
+          name: "Channel 1", settings: { Index: "#x1a00", SyncMan: "0" },
+          entries: [{ name: "Input", settings: { Index: "#x6000", Type: "BIT" } }],
+        }],
+      });
+      expect(terminal.path).toContain(`/Device:${deviceName}/Box:${couplerName}/Box:Term 2 (EL1008)`);
+      expect(engineering.treeRead({ path: terminal.children.find(child => child.xmlElement === "EtherCAT")!.path }).item.settings)
+        .toMatchObject({ ProductCode: "#x03f03052", PortABoxInfo: "#x01000001" });
+      expect(engineering.ioDescribeTerminal({ terminal: "Term 3 (EL2008)" }).terminal.channels[0])
+        .toMatchObject({ settings: { Index: "#x1600" }, children: [{ name: "Output" }] });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses traversal and junction/symlink escapes in XML, PLC object and solution references", () => {
+    const workspace = mkdtempSync(join(tmpdir(), "twincat-reference-boundary-"));
+    try {
+      const root = join(workspace, "project");
+      const outside = join(workspace, "outside");
+      mkdirSync(root);
+      mkdirSync(outside);
+      symlinkSync(outside, join(root, "external"), process.platform === "win32" ? "junction" : "dir");
+      const tsproj = join(root, "Machine.tsproj");
+      const plcproj = join(root, "MachinePlc.plcproj");
+      const solution = join(root, "Machine.sln");
+      writeFileSync(join(outside, "outside.xti"), '<TcSmItem><Device Name="Outside Device"/></TcSmItem>');
+      writeFileSync(join(outside, "Outside.TcPOU"), '<TcPlcObject><POU Name="Outside"/></TcPlcObject>');
+      writeFileSync(join(outside, "Outside.TcTTO"), '<TcPlcObject><Task Name="OutsideTask"/></TcPlcObject>');
+      writeFileSync(join(outside, "Outside.plcproj"), '<Project/>');
+      writeFileSync(join(root, "Inside.TcPOU"), '<TcPlcObject><POU Name="Inside"><Declaration>PROGRAM Inside</Declaration></POU></TcPlcObject>');
+      writeFileSync(tsproj, `<TcSmProject><Project><Io>
+        <Device Name="Inside Device"/>
+        <Device File="..\\outside\\outside.xti"/>
+        <Device File="external\\outside.xti"/>
+      </Io><Plc><Project PrjFilePath="MachinePlc.plcproj"/></Plc></Project></TcSmProject>`);
+      writeFileSync(plcproj, `<Project><ItemGroup>
+        <Compile Include="Inside.TcPOU"/>
+        <Compile Include="..\\outside\\Outside.TcPOU"/>
+        <Compile Include="external\\Outside.TcPOU"/>
+        <Compile Include="..\\outside\\Outside.TcTTO"/>
+        <Compile Include="external\\Outside.TcTTO"/>
+      </ItemGroup></Project>`);
+      const projectLine = (name: string, path: string) =>
+        `Project("{00000000-0000-0000-0000-000000000000}") = "${name}", "${path}", "{11111111-1111-1111-1111-111111111111}"`;
+      writeFileSync(solution, [
+        projectLine("Machine", "Machine.tsproj"),
+        projectLine("MachinePlc", "MachinePlc.plcproj"),
+        projectLine("Traversed", "..\\outside\\Outside.plcproj"),
+        projectLine("Linked", "external\\Outside.plcproj"),
+      ].join("\n"));
+
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: solution }],
+      });
+      expect(engineering.listProjects().projects.map(project => project.name)).toEqual(["Machine", "Machine", "MachinePlc"]);
+      expect(engineering.ioListTopology().devices.map(device => device.name)).toEqual(["Inside Device"]);
+      expect(engineering.plcListPous().pous.map(pou => pou.name)).toEqual(["Inside"]);
+      expect(engineering.plcListTasks().tasks).toEqual([]);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("reads task units, ordered program calls and uniquely identifiable PLC instance assignments", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-tasks-"));
+    try {
+      const project = join(root, "Machine.tsproj");
+      const plc = join(root, "PLC", "PLC.plcproj");
+      const task = join(root, "PLC", "PlcTask.TcTTO");
+      const external = join(root, "External.xti");
+      const plcConfig = join(root, "_Config", "PLC", "PLC.xti");
+      mkdirSync(join(root, "PLC"));
+      mkdirSync(join(root, "_Config", "PLC"), { recursive: true });
+      writeFileSync(project, `<TcSmProject><Project><System><Tasks>
+        <Task Id="3" Priority="20" CycleTime="100000" AmsPort="350" AutoStart="true"><Name>PlcTask</Name></Task>
+        <Task Name="OtherTask" Priority="20" CycleTimeMs="1.5" Disable="1" Comment="Disabled sample"/>
+        <Task Name="OidTask" OTCID="#x02010020" CycleTimeNs="500500"/>
+      </Tasks></System><Plc><Project File="PLC.xti"/></Plc><External File="External.xti"/></Project></TcSmProject>`);
+      writeFileSync(plcConfig, `<TcSmItem><Project PrjFilePath="PLC\\PLC.plcproj"><Instance Name="PLC Instance">
+        <Contexts><Context><Name>PlcTask</Name><Priority>20</Priority></Context></Contexts>
+        <TaskPouOids><TaskPouOid Prio="20" OTCID="#x08502001"/><TaskPouOid OTCID="0x02010020"/></TaskPouOids>
+      </Instance><Instance Name="Ambiguous Instance">
+        <TaskPouOids><TaskPouOid Prio="20" OTCID="#x08502002"/></TaskPouOids>
+      </Instance></Project></TcSmItem>`);
+      writeFileSync(plc, `<Project><ItemGroup><Compile Include="PlcTask.TcTTO"/></ItemGroup>
+        <TaskPouOids><TaskPouOid Name="ExternalTask" Prio="25" OTCID="#x08502003"/></TaskPouOids>
+      </Project>`);
+      writeFileSync(task, `<TcPlcObject><Task Name="PlcTask" Id="{aaf6d565-110e-4d48-8aa9-beb7fc5b776e}">
+        <CycleTime>10000</CycleTime><Priority>20</Priority>
+        <PouCalls><PouCall><Name>MAIN</Name></PouCall><PouCall><Name>UpdateIO</Name></PouCall></PouCalls>
+      </Task></TcPlcObject>`);
+      writeFileSync(external, `<TcSmItem><Tasks><Task Name="ExternalTask" Priority="25" CycleTimeNs="500000" ContextId="4">
+        <PouCall><Name>Poll</Name></PouCall>
+      </Task></Tasks></TcSmItem>`);
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: project }, { path: plc }],
+      });
+
+      const result = engineering.plcListTasks();
+      expect(result).toMatchObject({
+        count: 4, truncated: false, provenance: { source: "configuredProjectFile", editorState: "unknown" },
+      });
+      expect(result.tasks).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          name: "PlcTask", priority: 20, cycleTimeUs: 10000, cycleTimeMs: 10, autoStart: true,
+          port: 350, contextId: "3", pouCalls: ["MAIN", "UpdateIO"], sourceFiles: [project, plcConfig, task],
+          instances: [{ name: "PLC Instance", plcProjectFile: plc, taskPouOid: "#x08502001", sourceFile: plcConfig }],
+          project: expect.objectContaining({ path: project }),
+        }),
+        expect.objectContaining({ name: "OtherTask", cycleTimeUs: 1500, cycleTimeMs: 1.5, disabled: true, comment: "Disabled sample", instances: [] }),
+        expect.objectContaining({ name: "OidTask", cycleTimeUs: 500.5, instances: [expect.objectContaining({ taskPouOid: "0x02010020" })] }),
+        expect.objectContaining({
+          name: "ExternalTask", cycleTimeUs: 500, cycleTimeMs: 0.5, contextId: "4", pouCalls: ["Poll"],
+          sourceFiles: [external, plc], instances: [expect.objectContaining({ plcProjectFile: plc, taskPouOid: "#x08502003" })],
+        }),
+      ]));
+      expect(engineering.plcListTasks({ project: "PLC" }).tasks).toMatchObject([
+        { name: "PlcTask", cycleTimeUs: 10000, cycleTimeMs: 10, sourceFiles: [task] },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds the saved task list and supports direct TcTTO references", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-task-limit-"));
+    try {
+      const project = join(root, "Machine.tsproj");
+      const task = join(root, "PlcTask.TcTTO");
+      const otherTasks = Array.from({ length: 200 }, (_, index) =>
+        `<Task Name="Task${index}" CycleTimeMs="2"/>`).join("");
+      writeFileSync(project, `<TcSmProject><Tasks>${otherTasks}</Tasks><External File="PlcTask.TcTTO"/></TcSmProject>`);
+      writeFileSync(task, '<TcPlcObject><Task Name="PlcTask"><CycleTime>250</CycleTime><PouCall><Name>MAIN</Name></PouCall></Task></TcPlcObject>');
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: project }, { path: task }],
+      });
+      expect(engineering.plcListTasks()).toMatchObject({ count: 200, truncated: true });
+      expect(engineering.plcListTasks({ project: "PlcTask" }).tasks).toMatchObject([
+        { name: "PlcTask", cycleTimeUs: 250, cycleTimeMs: 0.25, pouCalls: ["MAIN"], sourceFiles: [task] },
+      ]);
+      writeFileSync(project, '<TcSmProject><External File="PlcTask.TcTTO"/></TcSmProject>');
+      expect(engineering.plcListTasks({ project: "Machine" }).tasks).toMatchObject([{ name: "PlcTask", sourceFiles: [task] }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads saved links in either orientation, filters before limiting, and leaves unclear directions unknown", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-io-mappings-"));
+    try {
+      const project = join(root, "Machine.tsproj");
+      const external = join(root, "Links.xti");
+      const io = "TIID^Device 1 (EtherCAT)^Term 2 (EL1008)";
+      writeFileSync(project, `<TcSmProject><Mappings>
+        <MappingInfo File="Links.xti"/>
+        <MappingInfo><OwnerA Name="PLC Instance"><OwnerB Name="${io}">
+          <Link VarA="PlcTask Inputs^MAIN.ready" VarB="Channel 1^Input"/>
+          <Link VarA="PlcTask Inputs^MAIN.reset" VarB="Channel 2^Input"/>
+        </OwnerB></OwnerA></MappingInfo>
+      </Mappings></TcSmProject>`);
+      writeFileSync(external, `<TcSmItem><VarLinks>
+        <VarLink OwnerA="TIID^Device 1 (EtherCAT)^Term 3 (EL2008)" OwnerB="TIPC^PLC^PLC Instance" VarA="Channel 1^Output" VarB="PlcTask Outputs^MAIN.run"/>
+        <Link VarA="TIPC^PLC^PLC Instance^MAIN.unknown" VarB="TIID^Device 2^Channel 1"/>
+        <Link VarA="missingPeer"/>
+      </VarLinks></TcSmItem>`);
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: project }],
+      });
+
+      expect(engineering.tcListIoLinks()).toMatchObject({
+        total: 4, limit: 100, truncated: false,
+        provenance: { source: "configuredProjectFile", editorState: "unknown" },
+        links: [
+          { ownerA: "PLC Instance", ownerB: io, varA: "PlcTask Inputs^MAIN.ready", varB: "Channel 1^Input",
+            plcVariable: "MAIN.ready", ioChannel: io + "^Channel 1^Input", direction: "input", sourceFile: project },
+          { plcVariable: "MAIN.reset", direction: "input" },
+          { plcVariable: "MAIN.run", direction: "output", sourceFile: external },
+          { plcVariable: "MAIN.unknown", ioChannel: "TIID^Device 2^Channel 1", direction: "unknown" },
+        ],
+      });
+      expect(engineering.tcListIoLinks({ project: "Machine", device: "el1008", direction: "input", limit: 1 }))
+        .toMatchObject({ total: 2, truncated: true, links: [{ plcVariable: "MAIN.ready" }] });
+      expect(engineering.tcListIoLinks({ symbol: "CHANNEL 1", device: "El2008", direction: "output" }))
+        .toMatchObject({ total: 1, links: [{ plcVariable: "MAIN.run" }] });
+      expect(engineering.tcListIoLinks({ project: "Other" })).toMatchObject({ total: 0, links: [] });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

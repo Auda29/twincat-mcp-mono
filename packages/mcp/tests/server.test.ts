@@ -977,8 +977,10 @@ describe("mcp tool definitions", () => {
       "tc_tree_search",
       "tc_tree_describe_item",
       "io_list_topology",
+      "tc_list_io_links",
       "io_describe_device",
       "io_describe_terminal",
+      "plc_list_tasks",
       "plc_list_pous",
       "plc_read_pou",
       "plc_search_code",
@@ -1122,6 +1124,30 @@ describe("mcp tool definitions", () => {
         results: [{ value: true }],
       },
     });
+  });
+
+  it("validates and forwards offline task and I/O link requests", async () => {
+    const runtime = createRuntimeStub({
+      plcListTasks: (input: unknown) => ({ tasks: [], count: 0, input }),
+      tcListIoLinks: (input: unknown) => ({ links: [], total: 0, input }),
+    });
+    const tools = createMcpToolDefinitions(runtime);
+    for (const name of ["plc_list_tasks", "tc_list_io_links"]) {
+      expect(tools.find(tool => tool.name === name)?.annotations)
+        .toEqual({ readOnlyHint: true, openWorldHint: false });
+    }
+    expect((await callMcpTool(tools, "plc_list_tasks", { project: "PLC" })).structuredContent)
+      .toMatchObject({ count: 0, input: { project: "PLC" } });
+    expect((await callMcpTool(tools, "plc_list_tasks", { symbol: "MAIN.ready" })).isError).toBe(true);
+    const filters = { project: "Machine", symbol: "MAIN.ready", device: "EL1008", direction: "input" };
+    expect((await callMcpTool(tools, "tc_list_io_links", filters)).structuredContent)
+      .toMatchObject({ total: 0, input: { ...filters, limit: 100 } });
+    for (const input of [
+      { extra: true }, { limit: 0 }, { limit: 201 }, { limit: 2.5 },
+      { direction: "both" }, { symbol: "x".repeat(257) }, { device: "x".repeat(257) },
+    ]) {
+      expect((await callMcpTool(tools, "tc_list_io_links", input)).isError).toBe(true);
+    }
   });
 
   it("dispatches TwinCAT-wide diagnostic tools", async () => {
