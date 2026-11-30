@@ -1,5 +1,17 @@
 # Release Flow
 
+## Beta 13 catalog verification
+
+The release builder generates four catalogs and compares them to the tools
+served by the corresponding child processes over a synthetic host pipe.
+
+| Profile | Catalog asset | Tools |
+| --- | --- | ---: |
+| Analysis | `engineering-analysis-catalog.json` | 6 |
+| Build | `engineering-catalog.json` | 11 |
+| Editor | `engineering-editor-catalog.json` | 16 |
+| Debug | `engineering-debug-catalog.json` | 20 |
+
 ## Engineering 0.5.13 TwinCAT build preflight compatibility
 
 Engineering 0.5.13 accepts PLC projects with zero imports or one allowlisted

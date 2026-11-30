@@ -37,8 +37,17 @@ describe("engineering child host handshake", () => {
           } else {
             if (frame.proof !== mac("request", clientNonce, frame.request)) { socket.destroy(); return; }
             const request = JSON.parse(frame.request);
-            const response = JSON.stringify({ protocolVersion: 1, sessionId, operationId: request.operationId, status: "succeeded", provenance: {},
-              result: request.operation === "debug.context" ? grant : { contextValidated: true, capabilities: { plcBuild: "unsupported" } } });
+            const payloads: Record<string, { provenance: object; result: object }> = {
+              "debug.context": { provenance: {}, result: grant },
+              "session.ping": { provenance: {}, result: { contextValidated: true, capabilities: { plcBuild: "unsupported" } } },
+              "ide.output.read": { provenance: { source: "ide_output_snapshot" },
+                result: { text: "Fixture Build Output", truncated: false, available: true } },
+            };
+            const payload = payloads[request.operation];
+            if (!payload) { socket.destroy(); return; }
+            const response = JSON.stringify({
+              protocolVersion: 1, sessionId, operationId: request.operationId, status: "succeeded", ...payload,
+            });
             socket.end(JSON.stringify({ response, proof: mac("response", clientNonce, response) }) + "\n");
           }
         }
@@ -61,9 +70,10 @@ describe("engineering child host handshake", () => {
       const releaseVersion = releaseRuntime === undefined ? undefined
         : JSON.parse(await readFile(join(releaseRuntime, "packages/mcp/package.json"), "utf8")).version;
       for (const [arg, count, catalog] of [
-        ["--host-bootstrap-stdin", 9, "engineering-catalog.json"],
+        ["--host-analysis-bootstrap-stdin", 6, "engineering-analysis-catalog.json"],
+        ["--host-bootstrap-stdin", 11, "engineering-catalog.json"],
         ["--host-editor-bootstrap-stdin", 16, "engineering-editor-catalog.json"],
-        ["--host-debug-bootstrap-stdin", 15, "engineering-debug-catalog.json"],
+        ["--host-debug-bootstrap-stdin", 20, "engineering-debug-catalog.json"],
       ] as const) {
         const child = spawn(process.execPath, [entry, arg], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
         const terminated = once(child, "exit");
@@ -91,45 +101,53 @@ describe("engineering child host handshake", () => {
             expect(tools).toEqual(expected.tools);
           }
           const names = tools.map((tool: { name: string }) => tool.name);
-          expect(new Set(names).size).toBe(count);
-          expect(names.includes("plc_source_apply")).toBe(count === 16);
-          expect(names.includes("plc_source_create")).toBe(count === 16);
-          const debugNames = ["plc_debug_state", "plc_debug_read", "plc_debug_wait_until",
-            "plc_debug_watch", "plc_debug_unwatch", "plc_debug_list_watches"];
+          const analysisNames = ["tc_session_describe", "tc_project_association", "plc_source_targets",
+            "plc_source_read", "tc_ide_error_list", "tc_ide_output_read"];
+          const buildNames = ["plc_build_project", "tc_error_list", "tc_output_read", "tc_operation_get", "tc_operation_cancel"];
+          const editorNames = ["plc_source_preview", "plc_source_apply", "plc_source_rollback", "plc_source_journal", "plc_source_create"];
+          const debugNames = ["plc_state", "plc_read", "plc_wait_until", "plc_watch", "plc_unwatch", "plc_list_watches",
+            "plc_list_symbols", "plc_describe_symbol", "target_info"];
           expect(tools).toHaveLength(count);
-          expect(names.filter((name: string) => name.startsWith("plc_debug_"))).toEqual(count === 15 ? debugNames : []);
-          if (count === 15) {
+          expect(names).toEqual([...analysisNames, ...(count === 6 ? [] : buildNames),
+            ...(count === 16 ? editorNames : []), ...(count === 20 ? debugNames : [])]);
+          const call = async (name: string, args: Record<string, unknown>) => {
+            child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }) + "\n");
+            return (await next()).result;
+          };
+          const snapshot = (await call("tc_ide_output_read", {})).structuredContent;
+          expect(snapshot).toMatchObject({ status: "succeeded", provenance: { source: "ide_output_snapshot" },
+            result: { text: "Fixture Build Output", truncated: false, available: true } });
+          expect(snapshot).not.toHaveProperty("provenance.buildOperationId");
+          if (count === 20) {
             for (const tool of tools.filter((tool: { name: string }) => debugNames.includes(tool.name))) {
               expect(tool.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
               expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
             }
-            const call = async (name: string, args: Record<string, unknown>) => {
-              child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }) + "\n");
-              return (await next()).result;
-            };
             // The synthetic host grants a different symbol. These refusals never open ADS.
             const condition = { allOf: [{ name: "MAIN.denied", operator: "equals", value: true }] };
-            expect((await call("plc_debug_wait_until", { condition, timeoutMs: 120_000 })).structuredContent)
+            expect((await call("plc_wait_until", { condition, timeoutMs: 120_000 })).structuredContent)
               .toEqual({ status: "symbol_not_approved" });
-            expect((await call("plc_debug_wait_until", { condition, timeoutMs: 120_001 })).isError).toBe(true);
-            expect((await call("plc_debug_watch", { name: "MAIN.denied" })).structuredContent)
+            expect((await call("plc_wait_until", { condition, timeoutMs: 120_001 })).isError).toBe(true);
+            expect((await call("plc_describe_symbol", { name: "MAIN.denied" })).structuredContent)
               .toEqual({ status: "symbol_not_approved" });
-            expect((await call("plc_debug_list_watches", {})).structuredContent)
+            expect((await call("plc_watch", { name: "MAIN.denied" })).structuredContent)
+              .toEqual({ status: "symbol_not_approved" });
+            expect((await call("plc_list_watches", {})).structuredContent)
               .toEqual({ status: "succeeded", source: "ads_live", watches: [], count: 0 });
-            expect((await call("plc_debug_unwatch", { name: approvedSymbol })).structuredContent)
+            expect((await call("plc_unwatch", { name: approvedSymbol })).structuredContent)
               .toMatchObject({ status: "succeeded", source: "ads_live", watch: { name: approvedSymbol, active: false } });
           }
           expect(names).not.toContain("plc_write");
-          expect(names).not.toContain("plc_read");
+          expect(names.includes("plc_read")).toBe(count === 20);
         } finally {
           clearTimeout(timer);
           child.stdin.end();
           // Debug should also terminate cleanly on stdin EOF.
-          if (count !== 15) child.kill();
+          if (count !== 20) child.kill();
           const shutdownTimer = setTimeout(() => child.kill(), 2_000);
           const [exitCode] = await terminated;
           clearTimeout(shutdownTimer);
-          if (count === 15) expect(exitCode).toBe(0);
+          if (count === 20) expect(exitCode).toBe(0);
         }
       }
     } finally { server.close(); }

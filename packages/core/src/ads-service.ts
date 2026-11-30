@@ -89,6 +89,7 @@ export interface PlcDataTypeMemberDescription {
   readonly arrayInfos: AdsDataType["arrayInfos"];
   readonly attributes: AdsDataType["attributes"];
   readonly subItems?: PlcDataTypeMemberDescription[];
+  readonly subItemsTruncated?: true;
 }
 
 export interface PlcSymbolDescription extends PlcSymbolSummary {
@@ -807,17 +808,7 @@ function toDataTypeDescription(
   dataType: AdsDataType,
   depth = 0,
 ): PlcDataTypeMemberDescription {
-  const description: {
-    name: string;
-    type: string;
-    size: number;
-    offset: number;
-    comment: string;
-    arrayDimension: number;
-    arrayInfos: AdsDataType["arrayInfos"];
-    attributes: AdsDataType["attributes"];
-    subItems?: PlcDataTypeMemberDescription[];
-  } = {
+  const description: PlcDataTypeMemberDescription = {
     name: dataType.name,
     type: dataType.type,
     size: dataType.size,
@@ -828,13 +819,12 @@ function toDataTypeDescription(
     attributes: dataType.attributes,
   };
 
-  if (depth < 2 && dataType.subItems.length > 0) {
-    description.subItems = dataType.subItems.map((subItem) =>
-      toDataTypeDescription(subItem, depth + 1),
-    );
-  }
-
-  return description;
+  if (dataType.subItems.length === 0) return description;
+  if (depth >= 2) return { ...description, subItemsTruncated: true };
+  return {
+    ...description,
+    subItems: dataType.subItems.map((subItem) => toDataTypeDescription(subItem, depth + 1)),
+  };
 }
 
 function toSymbolDescription(

@@ -27,7 +27,7 @@ import {
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { bootstrapEngineeringHost } from "./engineering-bootstrap.js";
-import { createLiveEngineeringToolDefinitions } from "./engineering-live-tools.js";
+import { createLiveEngineeringToolDefinitions, type LiveEngineeringProfile } from "./engineering-live-tools.js";
 
 export const packageName = "twincat-mcp";
 
@@ -1590,21 +1590,25 @@ export async function main(): Promise<void> {
   }
 
   const argv = process.argv.slice(2);
-  const buildHost = argv.includes("--host-bootstrap-stdin");
-  const editorHost = argv.includes("--host-editor-bootstrap-stdin");
-  const debugHost = argv.includes("--host-debug-bootstrap-stdin");
-  const useHost = buildHost || editorHost || debugHost;
-  if (useHost && argv.length !== 1) throw new Error("Invalid Engineering host mode");
+  const hostProfiles = new Map<string, LiveEngineeringProfile>([
+    ["--host-analysis-bootstrap-stdin", "analysis"],
+    ["--host-bootstrap-stdin", "build"],
+    ["--host-editor-bootstrap-stdin", "editor"],
+    ["--host-debug-bootstrap-stdin", "debug"],
+  ]);
+  const hostFlag = argv.find(arg => hostProfiles.has(arg));
+  const profile = hostFlag === undefined ? undefined : hostProfiles.get(hostFlag);
+  if (profile !== undefined && argv.length !== 1) throw new Error("Invalid Engineering host mode");
   let binding: Awaited<ReturnType<typeof bootstrapEngineeringHost>> | undefined;
-  if (useHost) {
+  if (profile !== undefined) {
     try { binding = await bootstrapEngineeringHost(process.stdin); }
     catch { throw new Error("Engineering host bootstrap failed"); }
   }
-  const debugShutdown = debugHost ? new AbortController() : undefined;
-  const liveTools = binding === undefined ? [] : createLiveEngineeringToolDefinitions({
+  const debugShutdown = profile === "debug" ? new AbortController() : undefined;
+  const liveTools = binding === undefined || profile === undefined ? [] : createLiveEngineeringToolDefinitions({
     context: { sessionId: binding.sessionId, ...binding.expected },
     dispatch: (request, timeoutMs) => binding!.client.dispatch(request, timeoutMs),
-  }, { enableDevelopmentSourceTools: editorHost, enableDebugTools: debugHost, debugShutdown: debugShutdown?.signal });
+  }, { profile, debugShutdown: debugShutdown?.signal });
   const server = binding === undefined
     ? createMcpServer(createRuntimeFromConfig(await loadConfigInput()))
     : createMcpServerFromTools(liveTools);

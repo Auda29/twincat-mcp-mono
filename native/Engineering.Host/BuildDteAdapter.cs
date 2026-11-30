@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Text;
 using System.Runtime.InteropServices;
 using System.IO;
 
@@ -257,16 +258,50 @@ namespace TwinCatMcp.Engineering.Host
 
         public string ReadOutput()
         {
-            var windows = Get(dte, "DTE", "Windows");
-            var window = Call(windows, "Windows", "Item", "{34E76E81-EE4A-11D0-AE2E-00A0C90FFFC3}");
-            var output = Get(window, "Window", "Object");
-            var panes = Get(output, "OutputWindow", "OutputWindowPanes");
-            var pane = Call(panes, "OutputWindowPanes", "Item", "{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}");
-            var document = Get(pane, "OutputWindowPane", "TextDocument");
+            var document = OutputDocument(dte, interopTypes);
             var end = Get(document, "TextDocument", "EndPoint");
             if (Convert.ToInt32(Get(end, "TextPoint", "AbsoluteCharOffset"), CultureInfo.InvariantCulture) > 524288) return null;
             var edit = Call(Get(document, "TextDocument", "StartPoint"), "TextPoint", "CreateEditPoint");
             return (string)Call(edit, "EditPoint", "GetText", end);
+        }
+
+        internal static object ReadOutputSnapshot(object dte, EngineeringInteropTypes types)
+        {
+            const int maxBytes = 64 * 1024;
+            var document = OutputDocument(dte, types);
+            var end = InteropMemberAccess.Get(types.Resolve("EnvDTE.TextDocument"), document, "EndPoint");
+            var point = types.Resolve("EnvDTE.TextPoint");
+            var editPoint = types.Resolve("EnvDTE.EditPoint");
+            var endOffset = (int)InteropMemberAccess.Get(point, end, "AbsoluteCharOffset");
+            if (endOffset < 1) throw new InvalidOperationException();
+            var startOffset = Math.Max(1, endOffset - maxBytes);
+            var edit = InteropMemberAccess.Call(point, end, "CreateEditPoint");
+            InteropMemberAccess.Call(editPoint, edit, "MoveToAbsoluteOffset", startOffset);
+            var text = (string)InteropMemberAccess.Call(editPoint, edit, "GetText", end);
+            if (text == null) throw new InvalidOperationException();
+
+            // VS offsets count a newline as one character. Trim the bounded
+            // read again by UTF-8 size and keep complete Unicode characters.
+            var bytes = Encoding.UTF8.GetByteCount(text);
+            var first = 0;
+            while (bytes > maxBytes)
+            {
+                var width = char.IsSurrogatePair(text, first) ? 2 : 1;
+                bytes -= width == 2 ? 4 : text[first] <= 0x7f ? 1 : text[first] <= 0x7ff ? 2 : 3;
+                first += width;
+            }
+            if (first < text.Length && char.IsLowSurrogate(text[first])) first++;
+            return new { text = text.Substring(first), truncated = startOffset > 1 || first > 0, available = true };
+        }
+
+        private static object OutputDocument(object dte, EngineeringInteropTypes types)
+        {
+            var windows = InteropMemberAccess.Get(types.Resolve("EnvDTE.DTE"), dte, "Windows");
+            var window = InteropMemberAccess.Call(types.Resolve("EnvDTE.Windows"), windows, "Item", "{34E76E81-EE4A-11D0-AE2E-00A0C90FFFC3}");
+            var output = InteropMemberAccess.Get(types.Resolve("EnvDTE.Window"), window, "Object");
+            var panes = InteropMemberAccess.Get(types.Resolve("EnvDTE.OutputWindow"), output, "OutputWindowPanes");
+            var pane = InteropMemberAccess.Call(types.Resolve("EnvDTE.OutputWindowPanes"), panes, "Item", "{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}");
+            return InteropMemberAccess.Get(types.Resolve("EnvDTE.OutputWindowPane"), pane, "TextDocument");
         }
 
         public void Start(BuildTarget target) { Call(SolutionBuild, "SolutionBuild", "BuildProject", target.Configuration + "|" + target.Platform, target.ProjectFile, false); }

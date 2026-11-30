@@ -7,5 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Engineering.Host/SourcePolicy.cs" Link="SourcePolicy.cs" />
+    <ProjectReference Include="../Engineering.Host/TwinCatMcp.Engineering.Host.csproj" />
+    <Reference Include="System.Web.Extensions" />
   </ItemGroup>
 </Project>

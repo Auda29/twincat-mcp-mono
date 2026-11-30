@@ -12,6 +12,7 @@ internal static class SourcePolicyChecks
 
     public static int Main()
     {
+        IdeSnapshotChecks.Run();
         var context = "bound-session/context-1";
         var approvals = 0;
         var unsupported = new SourcePolicy(() => context, _ => { approvals++; return true; });

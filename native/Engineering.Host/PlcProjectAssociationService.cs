@@ -275,7 +275,8 @@ namespace TwinCatMcp.Engineering.Host
             "EnvDTE.SolutionContexts", "EnvDTE.SolutionContext", "EnvDTE.BuildDependencies", "EnvDTE.BuildDependency",
             "EnvDTE.Windows", "EnvDTE.Window", "EnvDTE.OutputWindow", "EnvDTE.OutputWindowPanes",
             "EnvDTE.OutputWindowPane", "EnvDTE.TextDocument", "EnvDTE.TextPoint", "EnvDTE.EditPoint",
-            "EnvDTE80.SolutionConfiguration2", "TCatSysManagerLib.ITcSysManager", "TCatSysManagerLib.ITcSmTreeItem",
+            "EnvDTE80.SolutionConfiguration2", "EnvDTE80.DTE2", "EnvDTE80.ToolWindows",
+            "EnvDTE80.ErrorList", "EnvDTE80.ErrorItems", "EnvDTE80.ErrorItem", "TCatSysManagerLib.ITcSysManager", "TCatSysManagerLib.ITcSmTreeItem",
             "TCatSysManagerLib.ITcSysManager7", "TCatSysManagerLib.ITcConfigManager",
             "TCatSysManagerLib.ITcProjectRoot", "TCatSysManagerLib.ITcPlcDeclaration", "TCatSysManagerLib.ITcPlcImplementation"
         };
@@ -300,8 +301,9 @@ namespace TwinCatMcp.Engineering.Host
                     else types.Add(name, type);
                 } catch { errors[name] = "inspection_failed"; }
             }
-            foreach (var prefix in new[] { "EnvDTE.", "TCatSysManagerLib." }) {
-                var members = types.Keys.Where(n => n.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+            foreach (var prefix in new[] { "EnvDTE.", "EnvDTE80.", "TCatSysManagerLib." }) {
+                // Optional Error List contracts must not affect build platform binding.
+                var members = types.Keys.Where(n => n != "EnvDTE80.SolutionConfiguration2" && n.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
                 if (members.Length > 1 && members.Any(n => !ReferenceEquals(types[n].Assembly, types[members[0]].Assembly)))
                     foreach (var name in members) { types.Remove(name); errors[name] = "family_mismatch"; }
             }

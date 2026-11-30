@@ -186,6 +186,7 @@ namespace TwinCatMcp.Engineering.Host
             // Observations never consume the non-evicting mutation replay budget.
             // Their UUIDs are not cached: repeating a poll obtains a fresh view.
             if (requestedName == "session.ping" || requestedName == "session.describe" ||
+                requestedName == "ide.diagnostics.read" || requestedName == "ide.output.read" ||
                 requestedName == "project.association" || requestedName == "project.online" || requestedName == "operation.get" || requestedName == "diagnostics.read" || requestedName == "output.read" || requestedName == "source.read" || requestedName == "source.journal" || requestedName == "source.targets")
             {
                 try { return DispatchValidated(requestJson, request, json, session, operation, out _); }
@@ -226,17 +227,16 @@ namespace TwinCatMcp.Engineering.Host
                 provenance = Provenance(null), error });
         }
 
-        private object Provenance(string buildOperationId, string source = "unknown", string dirtyState = "unknown", string persistence = null)
+        private object Provenance(string buildOperationId, string source = "unknown", string dirtyState = "unknown", string persistence = null, HostContext observed = null)
         {
-            HostContext observed = null;
-            try { observed = currentContext(); } catch { }
+            if (observed == null) { try { observed = currentContext(); } catch { } }
             var result = new Dictionary<string, object> {
                 { "source", source }, { "dirtyState", dirtyState }, { "observedAt", DateTime.UtcNow.ToString("o") },
-                { "buildOperationId", buildOperationId },
                 { "context", observed == null ? null : new { sessionId = observed.SessionId.ToString("D"), idePid = observed.IdePid,
                     ideStartedUtc = observed.IdeStartedUtc.ToUniversalTime().ToString("o"), solutionFile = observed.SolutionFile,
                     projectFile = observed.ProjectFile, contextEpoch = observed.ContextEpoch } }
             };
+            if (buildOperationId != null) result.Add("buildOperationId", buildOperationId);
             if (persistence != null) result.Add("persistence", persistence);
             return result;
         }
@@ -429,6 +429,40 @@ namespace TwinCatMcp.Engineering.Host
                         previewRetained = true;
                     }
                     return response;
+                }
+                if (name == "ide.diagnostics.read" || name == "ide.output.read")
+                {
+                    var diagnostics = name == "ide.diagnostics.read";
+                    var severity = "all";
+                    var limit = 50;
+                    if (args == null || args.Keys.Any(key => !diagnostics || (key != "severity" && key != "limit")))
+                        return Failure(json, session, operation, "refused", "invalid_ide_snapshot_arguments");
+                    if (args.TryGetValue("severity", out var severityArg)) severity = severityArg as string;
+                    if (args.TryGetValue("limit", out var limitArg)) limit = limitArg is int intLimit ? intLimit : 0;
+                    if ((severity != "all" && severity != "error" && severity != "warning" && severity != "message") || limit < 1 || limit > 100)
+                        return Failure(json, session, operation, "refused", "invalid_ide_snapshot_arguments");
+
+                    var source = diagnostics ? "ide_error_list_snapshot" : "ide_output_snapshot";
+                    object result;
+                    try
+                    {
+                        if (!interopTypes.IsAuthoritative) throw new InvalidOperationException();
+                        result = diagnostics ? IdeErrorListSnapshot.Read(dte, interopTypes, severity, limit) :
+                            BuildDteAdapter.ReadOutputSnapshot(dte, interopTypes);
+                    }
+                    catch
+                    {
+                        return Failure(json, session, operation, "unsupported", diagnostics ? "ide_error_list_unavailable" : "ide_output_unavailable");
+                    }
+                    try
+                    {
+                        current = currentContext();
+                        ValidateContext(expected, current, session);
+                        if (disposed) throw new ObjectDisposedException(nameof(EngineeringProvider));
+                    }
+                    catch { return Failure(json, session, operation, "conflict", "context_changed"); }
+                    return json.Serialize(new { protocolVersion = 1, sessionId = session.ToString("D"), operationId = operation.ToString("D"),
+                        status = "succeeded", provenance = Provenance(null, source, observed: current), result });
                 }
                 if (name == "project.online")
                 {

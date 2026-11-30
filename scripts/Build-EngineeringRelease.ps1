@@ -72,6 +72,7 @@ try {
         Copy-Item $hostProject -Destination $nativeDestination
         $helper = Join-Path $snapshot 'scripts/engineering-release-catalog.mjs'
         $catalogPaths = [ordered]@{
+            analysis = 'engineering-analysis-catalog.json'
             build = 'engineering-catalog.json'
             editor = 'engineering-editor-catalog.json'
             debug = 'engineering-debug-catalog.json'
