@@ -1,44 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EngineeringService, type SemanticIndex, type UsageKind } from "../src/index.js";
+import type { SemanticIndex, UsageKind } from "../src/index.js";
 import * as lexer from "../src/st-semantics/lexer.js";
 
-const roots: string[] = [];
+import { declaration, fixture, member, object, pou } from "./st-semantics-fixtures.js";
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
-function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "twincat-st-index-"));
-  roots.push(root);
-  const write = (name: string, contents: string | Buffer): string => {
-    const file = join(root, name);
-    writeFileSync(file, contents);
-    return file;
-  };
-  const manifest = (names: string[], file = "Test.plcproj"): string => write(file, "<Project><ItemGroup>" +
-    names.map(name => '<Compile Include="' + name + '"/>').join("") + "</ItemGroup></Project>");
-  const service = (paths: string[]) => new EngineeringService({
-    enabled: true, backend: "configuredProjectFiles", projectFiles: paths.map(path => ({ path })),
-  });
-  return { write, manifest, service };
-}
-
-const cdata = (text: string) => "<![CDATA[" + text + "]]>";
-const declaration = (text: string) => "<Declaration>" + cdata(text) + "</Declaration>";
-const implementation = (text: string) => "<Implementation><ST>" + cdata(text) + "</ST></Implementation>";
-const object = (tag: string, name: string, content: string) => '<TcPlcObject><' + tag + ' Name="' + name + '" Id="id-' +
-  name + '">' + content + "</" + tag + "></TcPlcObject>";
-const pou = (name: string, decl: string, body = "", members = "") =>
-  object("POU", name, declaration(decl) + (body ? implementation(body) : "") + members);
-const member = (tag: string, name: string, decl: string, body = "") =>
-  '<' + tag + ' Name="' + name + '" Id="id-' + name + '">' + declaration(decl) +
-  (body ? implementation(body) : "") + "</" + tag + ">";
+afterEach(() => vi.restoreAllMocks());
 
 function symbol(index: SemanticIndex, name: string) {
   const found = index.symbols.filter(candidate => candidate.qualifiedName === name);
@@ -515,13 +482,13 @@ describe("saved TwinCAT ST semantic index", () => {
   it("reports file budget, invalid XML and out-of-root or missing sources", () => {
     const { write, manifest, service } = fixture();
     write("Invalid.TcPOU", "<TcPlcObject>");
-    const names = Array.from({ length: 512 }, (_, index) => "Object" + index + ".TcPOU");
+    const names = Array.from({ length: 2_048 }, (_, index) => "Object" + index + ".TcPOU");
     for (const [i, name] of names.entries()) write(name, pou("P" + i, "PROGRAM P" + i));
     const plc = manifest(["../Outside.TcPOU", "Missing.TcPOU", "Invalid.TcPOU", ...names]);
     const index = service([plc]).plcSemanticIndex();
     expect(index.coverage.status).toBe("partial");
     expect(index.coverage.skippedFiles.map(file => file.reason)).toEqual(["read_error", "read_error", "file_budget", "parse_error"]);
-    expect(index.manifest).toHaveLength(512);
-    expect(index.units).toHaveLength(510);
-  });
+    expect(index.manifest).toHaveLength(2_048);
+    expect(index.units).toHaveLength(2_046);
+  }, 30_000);
 });

@@ -413,7 +413,7 @@ export class ProjectResolver {
               ? { ...resolvedCall, confidence: "qualified_match" } : resolvedCall);
             const routine = unique(call);
             if (routine && this.owner(routine)?.symbol.kind === "interface") {
-              emit(part, "call", binding(missing("dynamic_dispatch"), part));
+              emit(part, "call", { confidence: "unresolved", reason: "dynamic_dispatch", candidateIds: [routine.symbol.symbolId] });
             }
             if (endCall !== undefined) {
               argumentsAt(after + 1, endCall, spellingUnproved ? missing("unknown_symbol") : call);
@@ -427,8 +427,9 @@ export class ProjectResolver {
               const accessor = this.direct(entry, write ? "SET" : "GET");
               if (accessor.entries.length) {
                 emit(part, "call", binding(accessor, part));
-                if (this.owner(entry)?.symbol.kind === "interface" && unique(accessor)) {
-                  emit(part, "call", binding(missing("dynamic_dispatch"), part));
+                const routine = unique(accessor);
+                if (this.owner(entry)?.symbol.kind === "interface" && routine) {
+                  emit(part, "call", { confidence: "unresolved", reason: "dynamic_dispatch", candidateIds: [routine.symbol.symbolId] });
                 }
               }
             }

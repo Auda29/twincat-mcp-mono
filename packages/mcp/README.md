@@ -151,11 +151,35 @@ for the complete distinction from the bound child.
 - `plc_list_tasks` lists up to 200 saved task definitions for an optional
   project, including cycle times, ordered program calls, and identifiable PLC
   instance assignments.
+- `plc_find_references` returns saved declarations and usages of a resolved
+  symbol, including task entries and I/O mappings. Each item includes its
+  binding confidence and a bounded source snippet with a file digest.
+- `plc_get_call_hierarchy` returns one hop in the requested `callers` or
+  `callees` direction. Definite edges are exact semantic calls and saved task
+  entries. Up to 50 relevant unresolved call notes report dynamic dispatch,
+  pointers, and external libraries. An exact edge to an interface method
+  identifies its declaration, and a dynamic dispatch note flags the runtime
+  implementation as unknown.
 - `tc_list_io_links` lists saved I/O mappings with optional project, symbol,
   device, and direction filters. It returns up to 100 matches by default and
   accepts a limit from 1 to 200.
 - `io_list_topology`, `io_describe_device`, and `io_describe_terminal` follow
   external TwinCAT I/O items within the configured project or solution.
+
+Both semantic tools take a target with either `symbolId` or a case-insensitive
+`name`. Use a qualified name such as `MAIN.fbDevice` or provide
+`scopeObjectId` with an unqualified name. An ambiguous name returns candidate
+IDs and an empty page. Specify `project` when multiple PLC projects are bound.
+The tools export bare names and appear as `engineering_plc_find_references`
+and `engineering_plc_get_call_hierarchy` when mounted under `engineering`.
+
+Each semantic page defaults to 50 items and accepts a `limit` of 1 to 200.
+Pass `nextCursor` as `cursor` to continue the same query. Restart without a
+cursor if a saved edit changes the snapshot. Coordinates are one-based and
+relative to the ST declaration or implementation. For `project_xml` evidence,
+they locate the saved XML element. Check `coverage.status` before drawing
+conclusions from an empty page. A graphical body appears in `nonStObjects`
+and counts as skipped even when its declaration was indexed.
 
 Connection:
 

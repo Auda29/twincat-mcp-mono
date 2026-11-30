@@ -77,8 +77,8 @@ export class SemanticIndexCache<T> {
     const manifest = files.filter(file => file.fileDigestSha256)
       .map(({ canonicalPath, fileDigestSha256 }) => ({ canonicalPath, fileDigestSha256 }))
       .sort((left, right) => compareText(left.canonicalPath, right.canonicalPath));
-    const snapshotId = hashIdentity(manifest.map(file => [file.canonicalPath, file.fileDigestSha256]));
     const skippedFiles = [...missedFiles, ...files.flatMap(file => file.issue ? [file.issue] : [])];
+    const snapshotId = hashIdentity([manifest, skippedFiles.map(file => [file.sourceFile, file.reason])]);
     const key = hashIdentity([snapshotId, projects.map(project => [project.projectId, project.files.map(file => file.canonicalPath)]),
       bindings, skippedFiles]);
     if (this.previous?.key === key) return this.previous.index;
@@ -97,7 +97,7 @@ export class SemanticIndexCache<T> {
 
     const taskSymbols = new Map<string, SemanticSymbol>();
     for (const saved of bindings) {
-      const site = { sourceFile: saved.sourceFile, section: "project_xml" } as const;
+      const site = { sourceFile: saved.sourceFile, section: "project_xml", ...saved.site } as const;
       const resolution = mergeProjectTargets(saved.projectIds.flatMap(id => {
         const resolver = resolvers.get(id);
         return resolver ? [resolver.projectTarget(saved.spelling, saved.kind)] : [];
@@ -107,7 +107,9 @@ export class SemanticIndexCache<T> {
         const projectId = saved.projectIds.length === 1 ? saved.projectIds[0]! : saved.task.key;
         fromSymbolId = hashIdentity([projectId, "task", saved.task.key]);
         if (!taskSymbols.has(fromSymbolId)) {
-          taskSymbols.set(fromSymbolId, { site, symbolId: fromSymbolId, projectId, kind: "task",
+          const { snippet: _snippet, ...taskSite } = saved.task.site ?? {};
+          taskSymbols.set(fromSymbolId, { site: { sourceFile: saved.task.sourceFile, section: "project_xml", ...taskSite },
+            symbolId: fromSymbolId, projectId, kind: "task",
             name: saved.task.name, qualifiedName: saved.task.name });
         }
       }
@@ -129,7 +131,7 @@ export class SemanticIndexCache<T> {
       unit.declaration?.hasConditionalPragmas || unit.implementation?.hasConditionalPragmas);
     const unresolved = references.filter(reference => reference.confidence !== "exact_semantic");
     const index: SemanticIndex = {
-      snapshotId, manifest, units, symbols, references, callers, callees,
+      snapshotId, projectIds: projects.map(project => project.projectId), manifest, units, symbols, references, callers, callees,
       coverage: {
         status: skippedFiles.length || nonStSkipped.length || diagnostics.length || unresolved.length || hasConditionalPragmas
           ? "partial" : "complete",

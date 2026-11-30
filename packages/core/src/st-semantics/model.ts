@@ -38,6 +38,7 @@ export type SemanticReference = SemanticSite & Binding & {
   readonly fromSymbolId?: string;
   readonly spelling: string;
   readonly usageKind: UsageKind;
+  readonly snippet?: string;
 };
 
 export type CallEdge = SemanticReference & {
@@ -57,6 +58,7 @@ export type SemanticDiagnostic = SemanticSite & StDiagnostic;
 
 export interface SemanticIndex {
   readonly snapshotId: string;
+  readonly projectIds: readonly string[];
   readonly manifest: readonly { readonly canonicalPath: string; readonly fileDigestSha256: string }[];
   readonly units: readonly { readonly projectId: string; readonly unit: SourceUnit }[];
   readonly symbols: readonly SemanticSymbol[];
@@ -73,10 +75,17 @@ export interface SemanticIndex {
   };
 }
 
+export interface ProjectXmlSite {
+  readonly objectId: string;
+  readonly span: SourceSpan;
+  readonly snippet: string;
+}
+
 export interface ProjectBinding {
   readonly sourceFile: string;
   readonly projectIds: readonly string[];
   readonly spelling: string;
   readonly kind: "task_entry" | "io_mapping";
-  readonly task?: { readonly key: string; readonly name: string };
+  readonly site?: ProjectXmlSite;
+  readonly task?: { readonly key: string; readonly name: string; readonly sourceFile: string; readonly site?: ProjectXmlSite };
 }

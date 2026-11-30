@@ -40,6 +40,13 @@ import type {
   RuntimeLogQuery,
   RuntimeLogReadResult,
 } from "./diagnostics.js";
+import type {
+  PlcFindReferencesInput,
+  PlcFindReferencesResult,
+  PlcGetCallHierarchyInput,
+  PlcGetCallHierarchyResult,
+} from "./st-semantics/queries.js";
+
 import {
   EngineeringService,
   type EngineeringBuildAndGetErrorsResult,
@@ -337,6 +344,8 @@ export interface TwinCatAdsOperations {
   ioDescribeTerminal(
     input: IoDescribeTerminalInput,
   ): EngineeringIoDescribeTerminalResult;
+  plcFindReferences(input: PlcFindReferencesInput): PlcFindReferencesResult;
+  plcGetCallHierarchy(input: PlcGetCallHierarchyInput): PlcGetCallHierarchyResult;
   plcListTasks(input?: EngineeringPlcListTasksInput): EngineeringPlcListTasksResult;
   tcListIoLinks(input?: EngineeringTcListIoLinksInput): EngineeringTcListIoLinksResult;
   plcListPous(input?: PlcListPousInput): EngineeringPlcListPousResult;
@@ -436,6 +445,8 @@ export function createTwinCatAdsRuntime(
     ioListTopology: (input = {}) => engineering.ioListTopology(input),
     ioDescribeDevice: (input) => engineering.ioDescribeDevice(input),
     ioDescribeTerminal: (input) => engineering.ioDescribeTerminal(input),
+    plcFindReferences: (input) => engineering.plcFindReferences(input),
+    plcGetCallHierarchy: (input) => engineering.plcGetCallHierarchy(input),
     plcListTasks: (input = {}) => engineering.plcListTasks(input),
     tcListIoLinks: (input = {}) => engineering.tcListIoLinks(input),
     plcListPous: (input = {}) => engineering.plcListPous(input),

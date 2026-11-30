@@ -459,6 +459,18 @@ const tcListIoLinksInputSchema = ioListTopologyInputSchema.extend({
   limit: z.number().int().min(1).max(200).default(100),
 }).strict();
 const plcListTasksInputSchema = ioListTopologyInputSchema;
+const plcSemanticTargetSchema = z.union([
+  z.object({ symbolId: z.string().trim().min(1) }).strict(),
+  z.object({ name: z.string().trim().min(1), scopeObjectId: z.string().trim().min(1).optional() }).strict(),
+]);
+const plcFindReferencesInputSchema = ioListTopologyInputSchema.extend({
+  target: plcSemanticTargetSchema,
+  limit: z.number().int().min(1).max(200).optional(),
+  cursor: z.string().min(1).max(512).optional(),
+}).strict();
+const plcGetCallHierarchyInputSchema = plcFindReferencesInputSchema.extend({
+  direction: z.enum(["callers", "callees"]),
+}).strict();
 const ioDescribeDeviceInputSchema = z
   .object({
     device: z.string().trim().min(1, "I/O device must not be empty."),
@@ -1245,6 +1257,22 @@ export function createMcpToolDefinitions(
       annotations: { readOnlyHint: true, openWorldHint: false },
       execute: async (input: z.infer<typeof plcListTasksInputSchema>) =>
         runtime.plcListTasks(input),
+    },
+    {
+      name: "plc_find_references",
+      title: "Find Saved PLC Symbol References",
+      description: "Find paginated symbol references in saved TwinCAT sources. Resolve a unique symbol first by ID, qualified name, or scoped name. Check coverage and binding confidence.",
+      inputSchema: plcFindReferencesInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      execute: (input: z.infer<typeof plcFindReferencesInputSchema>) => runtime.plcFindReferences(input),
+    },
+    {
+      name: "plc_get_call_hierarchy",
+      title: "Get Saved PLC Call Hierarchy",
+      description: "List one hop of definite callers or callees in saved TwinCAT sources, including saved task entries. Check coverage and unresolved call notes.",
+      inputSchema: plcGetCallHierarchyInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      execute: (input: z.infer<typeof plcGetCallHierarchyInputSchema>) => runtime.plcGetCallHierarchy(input),
     },
     {
       name: "plc_list_pous",
