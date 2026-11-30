@@ -6,6 +6,8 @@ export {
 } from "./boundaries.js";
 
 export { EngineeringHostClient } from "./engineering-host-client.js";
+export type * from "./st-semantics/index.js";
+export type * from "./st-semantics/queries.js";
 
 export {
   DEFAULT_LOCAL_ADS_PORT,

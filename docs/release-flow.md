@@ -1,6 +1,6 @@
 # Release Flow
 
-## Engineering 0.6.0 catalog verification
+## Engineering 0.7.0 catalog verification
 
 The release builder generates four catalogs and compares them to the tools
 served by the corresponding child processes over a synthetic host pipe.
@@ -18,7 +18,7 @@ for `receipt.module.sourceTreeSha256`. Reproduce that hash using the exact
 `sourceCommit` recorded in the receipt.
 
 Pin the schema 2 receipt and each downloaded asset from the
-[0.6.0 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.6.0).
+[0.7.0 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.7.0).
 Record the assembled Core/MCP runtime audit in the release notes.
 
 ## Historical Engineering 0.5.13 TwinCAT build preflight compatibility

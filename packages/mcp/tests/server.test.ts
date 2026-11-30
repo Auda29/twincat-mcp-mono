@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import {
   callMcpTool,
@@ -8,6 +11,8 @@ import {
   formatCliVersion,
   isCliEntryPoint,
   createMcpToolDefinitions,
+  createMcpServer,
+  createRuntimeFromConfig,
 } from "../src/index.js";
 import type { TwinCatAdsRuntime } from "twincat-mcp-core";
 
@@ -981,6 +986,8 @@ describe("mcp tool definitions", () => {
       "io_describe_device",
       "io_describe_terminal",
       "plc_list_tasks",
+      "plc_find_references",
+      "plc_get_call_hierarchy",
       "plc_list_pous",
       "plc_read_pou",
       "plc_search_code",
@@ -1147,6 +1154,78 @@ describe("mcp tool definitions", () => {
       { direction: "both" }, { symbol: "x".repeat(257) }, { device: "x".repeat(257) },
     ]) {
       expect((await callMcpTool(tools, "tc_list_io_links", input)).isError).toBe(true);
+    }
+  });
+
+  it("advertises and executes saved semantic queries through the MCP protocol", async () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-mcp-semantics-"));
+    const client = new Client({ name: "semantic-queries-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const project = join(root, "Test.plcproj");
+    let server: ReturnType<typeof createMcpServer> | undefined;
+    try {
+      const runtime = createRuntimeFromConfig({
+        targetAmsNetId: "127.0.0.1.1.1",
+        engineering: { enabled: true, projectFiles: [{ path: project }] },
+      });
+      server = createMcpServer(runtime);
+      writeFileSync(project, '<Project><ItemGroup><Compile Include="Main.TcPOU"/><Compile Include="Tick.TcPOU"/></ItemGroup></Project>');
+      writeFileSync(join(root, "Main.TcPOU"), '<TcPlcObject><POU Name="MAIN"><Declaration><![CDATA[PROGRAM MAIN]]>' +
+        '</Declaration><Implementation><ST><![CDATA[Tick();]]></ST></Implementation></POU></TcPlcObject>');
+      writeFileSync(join(root, "Tick.TcPOU"), '<TcPlcObject><POU Name="Tick"><Declaration><![CDATA[PROGRAM Tick]]>' +
+        '</Declaration></POU></TcPlcObject>');
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const { tools } = await client.listTools();
+      const names = ["plc_find_references", "plc_get_call_hierarchy"];
+      for (const name of names) {
+        const registered = tools.filter(tool => tool.name === name || tool.name === "engineering_" + name);
+        expect(registered.map(tool => "engineering_" + tool.name)).toEqual(["engineering_" + name]);
+        expect(registered[0]).toMatchObject({
+          annotations: { readOnlyHint: true, openWorldHint: false },
+          inputSchema: { type: "object", additionalProperties: false, properties: {
+            target: { anyOf: [
+              { required: ["symbolId"], additionalProperties: false },
+              { required: ["name"], additionalProperties: false },
+            ] },
+          } },
+        });
+        const args = name === "plc_get_call_hierarchy" ? { direction: "callers" } : {};
+        for (const target of [{ symbolId: "x", name: "Tick" }, {}, { symbolId: "x", scopeObjectId: "s" },
+          { symbolId: " " }, { name: " " }, { name: "Tick", extra: true }]) {
+          const result = await client.callTool({ name, arguments: { ...args, target } });
+          expect(result.isError).toBe(true);
+        }
+        for (const extra of [{ limit: 0 }, { limit: 201 }, { limit: 2.5 }, { extra: true }]) {
+          const result = await client.callTool({ name, arguments: { ...args, target: { name: "Tick" }, ...extra } });
+          expect(result.isError).toBe(true);
+        }
+      }
+      const references = await client.callTool({ name: "plc_find_references", arguments: { target: { name: "Tick" } } });
+      expect(references.isError).not.toBe(true);
+      expect(references.structuredContent).toMatchObject({
+        total: 2, targetResolution: { status: "resolved", symbol: { qualifiedName: "Tick" } },
+        items: expect.arrayContaining([{ binding: "exact_semantic", usageKind: "call", snippet: "Tick();",
+          sourceFile: join(root, "Main.TcPOU"), objectId: expect.any(String), fromQualifiedName: "MAIN",
+          section: "implementation", spelling: "Tick", fromSymbolId: expect.any(String), line: 1, column: 1,
+          fileDigestSha256: expect.stringMatching(/^[a-f0-9]{64}$/) }]),
+      });
+      const hierarchy = await client.callTool({ name: "plc_get_call_hierarchy",
+        arguments: { project: "Test", target: { name: "Tick" }, direction: "callers" } });
+      expect(hierarchy.isError).not.toBe(true);
+      expect(hierarchy.structuredContent).toMatchObject({
+        total: 1, direction: "callers",
+        items: [{ binding: "exact_semantic", edgeKind: "call", caller: { qualifiedName: "MAIN" },
+          callee: { qualifiedName: "Tick" }, snippet: "Tick();" }],
+        unresolvedNotes: [],
+      });
+      const invalidDirection = await client.callTool({ name: "plc_get_call_hierarchy",
+        arguments: { target: { name: "Tick" }, direction: "both" } });
+      expect(invalidDirection.isError).toBe(true);
+    } finally {
+      await client.close();
+      await server?.close();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
