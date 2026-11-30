@@ -12,7 +12,18 @@ The packages share one TypeScript workspace and one ADS domain layer. Protocol
 adapters stay thin: Pi owns lifecycle hooks and context injection, MCP owns MCP
 tool registration and stdio transport, and the core owns ADS operations.
 
-## Engineering 0.6.0
+## Engineering 0.7.0
+
+The read-only `plc_find_references` and `plc_get_call_hierarchy` tools analyze
+saved TwinCAT Structured Text. Results identify binding confidence and report
+partial coverage when the analyzer encounters constructs outside its supported
+subset.
+
+Use the [Engineering 0.7.0 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.7.0)
+and verify the schema 2 receipt and downloaded assets. The Analysis, Build,
+Editor, and Debug catalogs contain 6, 11, 16, and 20 tools respectively.
+
+## Historical Engineering 0.6.0
 
 The read-only Analysis profile exposes source discovery, source reads, and IDE
 Error List and Output snapshots. The Build profile consolidates project builds
