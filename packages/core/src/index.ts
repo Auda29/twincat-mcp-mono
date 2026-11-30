@@ -170,6 +170,7 @@ export {
   type PlcReadGroupResult,
   type PlcStateResult,
   type PlcSymbolDescription,
+  type PlcSymbolDescriptionOptions,
   type PlcSymbolGroupSummary,
   type PlcSymbolSummary,
   type PlcWatchMode,

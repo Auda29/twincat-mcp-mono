@@ -95,6 +95,22 @@ describe("bound Debug metadata", () => {
     expect(disconnect).toHaveBeenCalledOnce();
   });
 
+  it("uses canonical ADS symbol names for an exact-case grant", async () => {
+    const config = normalizeTwinCatAdsConfig({ targetAmsNetId: grant.amsNetId, targetAdsPort: grant.adsPort });
+    const service = new AdsService(config);
+    vi.spyOn(service, "connect").mockResolvedValue(service.client.connection);
+    vi.spyOn(service.client, "getSymbols").mockResolvedValue({
+      "main.ready": { ...symbol, name: " MAIN.ready " },
+      "main.private": { ...symbol, name: "MAIN.private" },
+    } as Awaited<ReturnType<typeof service.client.getSymbols>>);
+    vi.spyOn(service, "disconnect").mockResolvedValue(undefined);
+    const tools = createDebugLiveTools(vi.fn().mockResolvedValue(response()), () => service);
+    const list = tools.find(tool => tool.name === "plc_list_symbols")!;
+    expect(await list.execute({ filter: "MaIn" })).toMatchObject({
+      status: "succeeded", total: 1, symbols: [{ name: "MAIN.ready" }],
+    });
+  });
+
   it("paginates all symbols with an all-symbol grant", async () => {
     const { symbols, listSymbols } = setup(vi.fn().mockResolvedValue(response(allGrant)));
     listSymbols.mockResolvedValue(Array.from({ length: 52 }, (_, index) => ({ ...symbol, name: `Global.value${index}` })));
@@ -115,7 +131,7 @@ describe("bound Debug metadata", () => {
     const json = JSON.stringify(result);
     expect(json).not.toMatch(/indexGroup|indexOffset|attributes|raw|tooDeep/);
     expect(result.symbol.dataType.subItems).toHaveLength(97);
-    expect(describeSymbol).toHaveBeenCalledExactlyOnceWith(symbol.name);
+    expect(describeSymbol).toHaveBeenCalledExactlyOnceWith(symbol.name, { maxDepth: 4, maxNodes: 100 });
     expect(disconnect).toHaveBeenCalledOnce();
   });
 
@@ -198,6 +214,25 @@ describe("bound Debug ADS reads", () => {
     expect(invoke).toHaveBeenCalledTimes(10);
     expect(disconnect).toHaveBeenCalledOnce();
   });
+
+  it.each([{ symbols: ["MAIN.ready"] }, { symbols: ["MAIN.ready", "MAIN.cycle"] }])(
+    "discards samples after a transient context failure observed by plc_state (%s)",
+    async ({ symbols }) => {
+      const { read, state, invoke, readSymbol, disconnect } = setup();
+      const entered = deferred<void>();
+      const resume = deferred<typeof observation>();
+      readSymbol.mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+      const pending = read.execute({ symbols });
+      await entered.promise;
+      invoke.mockRejectedValueOnce(new Error("transient context failure"));
+      expect(await state.execute({})).toEqual({ status: "online_session_not_verified" });
+      expect(await state.execute({})).toMatchObject({ status: "online" });
+      resume.resolve(observation);
+      expect(await pending).toEqual({ status: "online_context_changed" });
+      expect(readSymbol).toHaveBeenCalledExactlyOnceWith("MAIN.ready");
+      expect(disconnect).toHaveBeenCalledOnce();
+    },
+  );
 
   it("stops and discards earlier samples when scope changes between reads", async () => {
     const invoke = vi.fn().mockResolvedValueOnce(response(allGrant)).mockResolvedValueOnce(response(allGrant))

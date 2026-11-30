@@ -30,9 +30,29 @@ export interface LiveEngineeringToolBinding {
 
 const startInput = z.object({}).strict();
 const buildInput = z.object({ configuration: z.enum(["Debug", "Release"]), platform: z.enum(["TwinCAT RT (x86)", "TwinCAT RT (x64)"]) }).strict();
+const diagnosticSeverity = z.enum(["error", "warning", "message"]);
+const severityFilter = z.enum(["all", ...diagnosticSeverity.options]);
 const ideDiagnosticsInput = z.object({
-  severity: z.enum(["all", "error", "warning", "message"]).default("all"),
+  severity: severityFilter.default("all"),
   limit: z.number().int().min(1).max(100).default(50),
+}).strict();
+const ideDiagnosticsResult = z.object({
+  items: z.array(z.object({
+    severity: diagnosticSeverity,
+    description: z.string().max(512).nullable(),
+    fileName: z.string().max(512).nullable(),
+    line: z.number().int(),
+    column: z.number().int(),
+    project: z.string().max(256).nullable(),
+  }).strict()).max(100),
+  totalObserved: z.number().int().min(0).max(101),
+  truncated: z.boolean(),
+  severityFilter,
+}).strict();
+const ideOutputResult = z.object({
+  text: z.string().refine((value) => Buffer.byteLength(value, "utf8") <= 65536),
+  truncated: z.boolean(),
+  available: z.literal(true),
 }).strict();
 const targetInput = z.object({ targetOperationId: uuid }).strict();
 const sourceInput = z.object({ objectId: z.string().min(1).max(1024), section: z.enum(["declaration", "implementation"]) }).strict();
@@ -125,27 +145,35 @@ export function createLiveEngineeringToolDefinitions(
     const operationId = randomUUID();
     const target = typeof args.targetOperationId === "string" ? args.targetOperationId : operationId;
     const request = JSON.stringify({ protocolVersion: 1, sessionId, operationId, operation, expected, arguments: args });
-    const ideSnapshot = operation === "ide.diagnostics.read" || operation === "ide.output.read";
+    const snapshotSchema = operation === "ide.diagnostics.read" ? ideDiagnosticsResult
+      : operation === "ide.output.read" ? ideOutputResult : undefined;
     const sourceOperation = operation.startsWith("source.");
-    const discovery = ideSnapshot || sourceOperation || operation === "session.describe"
+    const discovery = snapshotSchema !== undefined || sourceOperation || operation === "session.describe"
       || operation === "project.association" || operation === "debug.context";
     try {
       // Exactly one dispatch. In particular, an unknown submission is not retried.
       // Context checks also run during a wait and should fail closed promptly.
       const timeoutMs = operation === "debug.context" ? 3_000 : approval ? 125_000 : 30_000;
       const text = await dispatch(request, timeoutMs);
-      if (Buffer.byteLength(text, "utf8") > (sourceOperation || ideSnapshot ? 1024 : 512) * 1024) throw new Error("Oversized response");
+      if (Buffer.byteLength(text, "utf8") > (sourceOperation || snapshotSchema ? 1024 : 512) * 1024) throw new Error("Oversized response");
       const response = responseSchema.parse(JSON.parse(text));
       if (response.sessionId !== sessionId || response.operationId !== operationId) throw new Error("Response binding mismatch");
       const result = response.result;
-      const resultBuildId = result !== null && typeof result === "object" && !Array.isArray(result)
-        ? (result as Record<string, unknown>).buildOperationId : undefined;
+      const resultObject = result !== null && typeof result === "object" && !Array.isArray(result)
+        ? result as Record<string, unknown> : undefined;
+      const resultBuildId = resultObject?.buildOperationId;
       const provenanceBuildId = response.provenance.buildOperationId;
       if ((resultBuildId != null && resultBuildId !== target) ||
           (provenanceBuildId != null && provenanceBuildId !== target)) throw new Error("Build ownership mismatch");
-      if (ideSnapshot && (resultBuildId != null || provenanceBuildId != null || response.buildOperationId != null ||
-          Object.hasOwn(response, "output") || Object.hasOwn(response, "diagnostics")))
-        throw new Error("Unexpected build fields in IDE snapshot");
+      if (discovery && [response, response.provenance, resultObject].some(
+        (record) => record && Object.hasOwn(record, "buildOperationId"),
+      )) throw new Error("Unexpected build ownership in host observation");
+      if (snapshotSchema) {
+        if (["output", "diagnostics", "outputTruncated", "diagnosticsTruncated"].some(
+          (field) => Object.hasOwn(response, field) || Object.hasOwn(response.provenance, field),
+        )) throw new Error("Unexpected build fields in IDE snapshot");
+        if (response.status === "succeeded") snapshotSchema.parse(result);
+      }
       const hasEvidence = response.output != null || (response.diagnostics?.length ?? 0) > 0;
       if (discovery && hasEvidence) throw new Error("Unexpected build evidence");
       if (!discovery && (hasEvidence || ["accepted", "running", "succeeded", "failed", "cancelled"].includes(response.status)) &&

@@ -63,7 +63,7 @@ describe("explicit live engineering tools", () => {
   );
   it("routes source preview and mutation through the bound manual lane", async () => {
     const { dispatch, tool } = setup((request) => ({ protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
-      status: "succeeded", provenance: { source: "liveBuffer", dirtyState: "dirty", buildOperationId: null }, result: { previewOperationId: request.operationId } }));
+      status: "succeeded", provenance: { source: "liveBuffer", dirtyState: "dirty" }, result: { previewOperationId: request.operationId } }));
     const objectId = "C:\\fixture\\Main.TcPOU|11111111-1111-1111-1111-111111111111|Main";
     const preview = await tool("plc_source_preview").execute({ objectId, section: "implementation", proposedText: "a := 2;" }) as Record<string, unknown>;
     expect(preview.status).toBe("succeeded");
@@ -200,33 +200,50 @@ describe("explicit live engineering tools", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
-  it.each(["tc_ide_error_list", "tc_ide_output_read"])("rejects build fields in %s even when the ID matches the request", async name => {
+  it.each([
+    ["tc_ide_error_list", { items: [], totalObserved: 0, truncated: false, severityFilter: "all" }],
+    ["tc_ide_output_read", { text: "", truncated: false, available: true }],
+  ] as const)("rejects build fields in %s", async (name, snapshot) => {
     for (const badFields of [
       (id: unknown) => ({ provenance: { buildOperationId: id } }),
-      (id: unknown) => ({ result: { buildOperationId: id } }),
+      (id: unknown) => ({ result: { ...snapshot, buildOperationId: id } }),
       (id: unknown) => ({ buildOperationId: id }),
+      () => ({ result: { ...snapshot, outputTruncated: true } }),
+      () => ({ result: { ...snapshot, diagnosticsTruncated: false } }),
       () => ({ output: null }),
       () => ({ diagnostics: [] }),
       () => { throw new Error("transport secret"); },
     ]) {
-      const { dispatch, tool } = setup(request => ({
-        protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
-        status: "succeeded", provenance: {}, ...badFields(request.operationId),
-      }));
-      const result = await tool(name).execute({});
-      expect(result).toMatchObject({ status: "unknown", error: "Host observation could not be verified." });
-      expect(result).not.toHaveProperty("provenance.buildOperationId");
-      expect(result).not.toHaveProperty("result");
-      expect(result).not.toHaveProperty("output");
-      expect(result).not.toHaveProperty("diagnostics");
-      expect(dispatch).toHaveBeenCalledOnce();
+      for (const nullOwner of [false, true]) {
+        const { dispatch, tool } = setup(request => ({
+          protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
+          status: "succeeded", provenance: {}, result: snapshot, ...badFields(nullOwner ? null : request.operationId),
+        }));
+        const result = await tool(name).execute({});
+        expect(result).toMatchObject({ status: "unknown", error: "Host observation could not be verified." });
+        expect(result).not.toHaveProperty("provenance.buildOperationId");
+        expect(result).not.toHaveProperty("result");
+        expect(result).not.toHaveProperty("output");
+        expect(result).not.toHaveProperty("diagnostics");
+        expect(dispatch).toHaveBeenCalledOnce();
+      }
     }
   });
+
+  it.each([{ buildOperationId: null }, { provenance: { buildOperationId: null } }, { result: { buildOperationId: null } }])(
+    "rejects a build ownership field in discovery responses", async extra => {
+      const { tool } = setup(request => ({
+        protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
+        status: "succeeded", provenance: {}, ...extra,
+      }));
+      expect(await tool("tc_session_describe").execute({})).toMatchObject({ status: "unknown" });
+    },
+  );
 
   it("returns association evidence without treating it as a build result", async () => {
     const { dispatch, tool } = setup((request) => ({
       protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
-      status: "succeeded", provenance: { source: "unknown", dirtyState: "unknown", buildOperationId: null },
+      status: "succeeded", provenance: { source: "unknown", dirtyState: "unknown" },
       result: { solutionFile: context.solutionFile, plcProjectFile: context.projectFile,
         twinCatProjectFile: "C:\\fixture\\a.tsproj", associationCount: 1, owningTwinCatPlcChildCount: 2,
         mappingDigest: "a".repeat(64), observedAtUtc: "2026-11-12T09:00:00Z", observationConsistency: "selectedMappingRechecked",

@@ -401,13 +401,16 @@ export function createDebugLiveTools(
         const { symbols } = readInput.parse(input);
         return withReadAccess(symbols, async (target, reader, close) => {
           const identity = JSON.stringify(target);
+          const revision = contextRevision;
           const values = [];
           for (const name of symbols) {
-            if (JSON.stringify(await onlineTarget()) !== identity) return { status: "online_context_changed" };
+            if (JSON.stringify(await onlineTarget()) !== identity || contextRevision !== revision)
+              return { status: "online_context_changed" };
             values.push(sample(name, await reader.readSymbol(name)));
           }
           await close();
-          if (JSON.stringify(await onlineTarget()) !== identity) return { status: "online_context_changed" };
+          if (JSON.stringify(await onlineTarget()) !== identity || contextRevision !== revision)
+            return { status: "online_context_changed" };
           return { status: "succeeded", source: "ads_live", values };
         });
       },
@@ -533,7 +536,7 @@ export function createDebugLiveTools(
       async execute(input) {
         const { name } = namedSymbolInput.parse(input);
         return observe([name], async (target, reader) => {
-          const symbol = await reader.describeSymbol(name);
+          const symbol = await reader.describeSymbol(name, { maxDepth: 4, maxNodes: 100 });
           if (symbol.name.toLowerCase() !== name.toLowerCase() || !approved(target, [symbol.name]))
             throw new Error("Unexpected symbol description");
           const { dataType, subItemsTruncated } = boundedDataType(symbol.dataType);
