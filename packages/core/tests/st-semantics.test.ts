@@ -176,6 +176,59 @@ describe("saved TwinCAT ST semantic index", () => {
     ]));
   });
 
+  it("uses the explicit global scope operator even when a POU variable shadows the name", () => {
+    const { write, manifest, service } = fixture();
+    write("G.TcGVL", object("GVL", "G", declaration("VAR_GLOBAL x : BOOL; END_VAR")));
+    write("Other.TcGVL", object("GVL", "Other", declaration("VAR_GLOBAL x : BOOL; END_VAR")));
+    write("Main.TcPOU", pou("Main", "PROGRAM Main\nVAR x, y : BOOL; END_VAR", ".x := TRUE;\ny := .x;"));
+    const plc = manifest(["Main.TcPOU", "G.TcGVL"]);
+    const engineering = service([plc]);
+    const index = engineering.plcSemanticIndex();
+    expect(usages(index, "G.x", "write")).toHaveLength(1);
+    expect(usages(index, "G.x", "read")).toHaveLength(1);
+    expect(usages(index, "Main.x")).toEqual([]);
+
+    manifest(["Main.TcPOU", "G.TcGVL", "Other.TcGVL"]);
+    const ambiguous = engineering.plcSemanticIndex();
+    const refs = ambiguous.coverage.unresolved.filter(ref => ref.spelling === "x");
+    const candidateIds = ["G.x", "Other.x"].map(name => symbol(ambiguous, name).symbolId);
+    expect(refs).toMatchObject([
+      { usageKind: "write", confidence: "ambiguous", candidateIds },
+      { usageKind: "read", confidence: "ambiguous", candidateIds },
+    ]);
+  });
+
+  it("keeps unsupported receivers and their chained members out of lexical scope", () => {
+    const { write, manifest, service } = fixture();
+    const run = member("Method", "Run", "METHOD Run");
+    write("Device.TcPOU", pou("Device", "FUNCTION_BLOCK Device", "", run));
+    write("Main.TcPOU", pou("Main", "PROGRAM Main\nVAR fb : Device; local : BOOL; END_VAR",
+      "fb.Run();\n(fb).Run().Run();\n(1).Run();\nTRUE.Run();\n16#1.Run();\n(fb).Unknown^.local := TRUE;", run));
+    const index = service([manifest(["Device.TcPOU", "Main.TcPOU"])]).plcSemanticIndex();
+    expect(edges(index, "Main", "Device.Run")).toHaveLength(1);
+    expect(edges(index, "Main", "Main.Run")).toEqual([]);
+    expect(usages(index, "Main.local")).toEqual([]);
+    expect(index.coverage.unresolved).toContainEqual(expect.objectContaining({
+      spelling: "local", confidence: "unresolved", reason: "unsupported_syntax", usageKind: "write",
+    }));
+    const refs = index.coverage.unresolved.filter(ref => ref.spelling === "Run");
+    expect(refs).toHaveLength(5);
+    for (const ref of refs) expect(ref).toMatchObject({
+      confidence: "unresolved", reason: "unsupported_syntax", usageKind: "call",
+    });
+  });
+
+  it("calls function blocks through instances and rejects bare FB type invocations", () => {
+    const { write, manifest, service } = fixture();
+    write("Device.TcPOU", pou("Device", "FUNCTION_BLOCK Device"));
+    write("Main.TcPOU", pou("Main", "PROGRAM Main\nVAR fb : Device; END_VAR", "fb();\nDevice();"));
+    const index = service([manifest(["Device.TcPOU", "Main.TcPOU"])]).plcSemanticIndex();
+    expect(edges(index, "Main", "Device")).toMatchObject([{ spelling: "fb" }]);
+    expect(index.coverage.unresolved).toContainEqual(expect.objectContaining({
+      spelling: "Device", confidence: "unresolved", reason: "unsupported_syntax", usageKind: "call",
+    }));
+  });
+
   it("binds inheritance, interface declarations and dynamic dispatch independently", () => {
     const { write, manifest, service } = fixture();
     write("Base.TcPOU", pou("Base", "FUNCTION_BLOCK ABSTRACT Base\nVAR enabled : BOOL; END_VAR", "",
@@ -221,6 +274,31 @@ describe("saved TwinCAT ST semantic index", () => {
     expect(usages(index, "Main.y", "write")).toHaveLength(1);
     expect(edges(index, "Cylinder.Value.Get", "Cylinder.Value.Set")).toEqual([]);
     expect(index.coverage.status).toBe("complete");
+  });
+
+  it("tracks an explicit receiver's getter inside the same property's getter", () => {
+    const { write, manifest, service } = fixture();
+    const accessors = member("Get", "Get", "", "Value := peer.Value;") + member("Set", "Set", "");
+    write("Device.TcPOU", pou("Device", "FUNCTION_BLOCK Device\nVAR peer : REFERENCE TO Device; END_VAR", "",
+      member("Property", "Value", "PROPERTY Value : BOOL").replace("</Property>", accessors + "</Property>")));
+    const index = service([manifest(["Device.TcPOU"])]).plcSemanticIndex();
+    const getter = symbol(index, "Device.Value.Get").symbolId;
+    expect(index.callees.get(getter)).toMatchObject([{
+      symbolId: getter, spelling: "Value", usageKind: "call", span: { column: 15 },
+    }]);
+    expect(usages(index, "Device.Value", "write")).toMatchObject([{ fromSymbolId: getter, span: { column: 1 } }]);
+  });
+
+  it("records a named output passed through a pointer dereference as a write", () => {
+    const { write, manifest, service } = fixture();
+    write("Device.TcPOU", pou("Device", "FUNCTION_BLOCK Device\nVAR_OUTPUT done : BOOL; END_VAR"));
+    write("Main.TcPOU", pou("Main", "PROGRAM Main\nVAR d : Device; pOut : POINTER TO BOOL; END_VAR", "d(done => pOut^);"));
+    const index = service([manifest(["Device.TcPOU", "Main.TcPOU"])]).plcSemanticIndex();
+    expect(usages(index, "Device.done", "named_argument")).toHaveLength(1);
+    expect(usages(index, "Main.pOut", "read")).toHaveLength(1);
+    expect(index.coverage.unresolved).toMatchObject([{
+      spelling: "^", confidence: "unresolved", reason: "pointer_target", usageKind: "write",
+    }]);
   });
 
   it("resolves struct, alias, union and arrays with explicit pointer uncertainty", () => {
@@ -296,6 +374,90 @@ describe("saved TwinCAT ST semantic index", () => {
     const scoped = engineering.plcSemanticIndex({ project: "First" });
     expect(scoped.callers.get(symbol(scoped, "Main").symbolId)).toHaveLength(2);
     expect(usages(scoped, "Main.ready", "io_mapping")).toHaveLength(1);
+  });
+
+  it("leaves task entries unresolved when their explicit PLC owner is missing or uncontained", () => {
+    const { write, manifest, service } = fixture();
+    write("Main.TcPOU", pou("MAIN", "PROGRAM MAIN"));
+    const plc = manifest(["Main.TcPOU"]);
+    const system = write("Machine.tsproj", '<TcSmProject><Project PrjFilePath="Test.plcproj"/>' +
+      '<Task Name="Scheduled" Id="11"/><Project PrjFilePath="Missing.plcproj"><Instance Name="Missing">' +
+      '<TaskPouOids><TaskPouOid OTCID="11" PouName="MAIN"/></TaskPouOids></Instance></Project>' +
+      '<Task Name="OutsideTask" Id="12"/><Instance Name="Outside" PlcProjectFile="../Outside.plcproj">' +
+      '<TaskPouOids><TaskPouOid OTCID="12" PouName="MAIN"/></TaskPouOids></Instance>' +
+      '<Task Name="Direct" PrjFilePath="Missing.plcproj"><PouCall Name="MAIN"/></Task></TcSmProject>');
+    const index = service([system, plc]).plcSemanticIndex();
+    expect(index.callers.has(symbol(index, "MAIN").symbolId)).toBe(false);
+    const unresolved = index.coverage.unresolved.filter(ref => ref.usageKind === "task_entry");
+    expect(unresolved).toHaveLength(3);
+    for (const ref of unresolved) expect(ref).toMatchObject({ spelling: "MAIN", confidence: "unresolved" });
+    expect(index.coverage.status).toBe("partial");
+    expect(index.coverage.skippedFiles).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceFile: expect.stringMatching(/Missing\.plcproj$/), reason: "read_error" }),
+      expect.objectContaining({ sourceFile: expect.stringMatching(/Outside\.plcproj$/), reason: "read_error" }),
+    ]));
+  });
+
+  it("only binds saved I/O links with an addressable PLC root", () => {
+    const { write, manifest, service } = fixture();
+    write("Device.TcPOU", pou("Device", "FUNCTION_BLOCK Device\nVAR Value : BOOL; END_VAR"));
+    write("Main.TcPOU", pou("MAIN", "PROGRAM MAIN\nVAR fbDevice : Device; END_VAR"));
+    write("GVL.TcGVL", object("GVL", "GVL", declaration("VAR_GLOBAL bFlag : BOOL; gDevice : Device; END_VAR")));
+    const plc = manifest(["Device.TcPOU", "Main.TcPOU", "GVL.TcGVL"]);
+    const mappings = ["Device.Value", "MAIN.fbDevice.Value", "GVL.bFlag", "gDevice.Value"].map((name, i) =>
+      '<Link VarA="TIPC^' + name + '" VarB="TIID^Channel' + i + '"/>').join("");
+    const system = write("Machine.tsproj", '<TcSmProject><Project PrjFilePath="Test.plcproj"/>' +
+      "<Mappings>" + mappings + "</Mappings></TcSmProject>");
+    const index = service([system, plc]).plcSemanticIndex();
+    expect(usages(index, "Device.Value", "io_mapping").map(ref => ref.spelling)).toEqual(["MAIN.fbDevice.Value", "gDevice.Value"]);
+    expect(usages(index, "GVL.bFlag", "io_mapping").map(ref => ref.spelling)).toEqual(["GVL.bFlag"]);
+    expect(index.coverage.unresolved).toMatchObject([{ spelling: "Device.Value", confidence: "unresolved", usageKind: "io_mapping" }]);
+  });
+
+  it("indexes task calls and tracks snapshot changes in system-only TcTTO files", () => {
+    const { write, manifest, service } = fixture();
+    write("Main.TcPOU", pou("MAIN", "PROGRAM MAIN"));
+    write("Next.TcPOU", pou("NEXT", "PROGRAM NEXT"));
+    const plc = manifest(["Main.TcPOU", "Next.TcPOU"]);
+    const writeTask = (program: string) => write("Cycle.TcTTO", '<TcPlcObject><Task Name="Cycle">' +
+      '<PouCalls><PouCall Name="' + program + '"/></PouCalls></Task></TcPlcObject>');
+    writeTask("MAIN");
+    const system = write("Machine.tsproj", '<TcSmProject><Project PrjFilePath="Test.plcproj"/>' +
+      '<External File="Cycle.TcTTO"/></TcSmProject>');
+    const engineering = service([system, plc]);
+    const initial = engineering.plcSemanticIndex({ project: "Test" });
+    expect(initial.manifest).toContainEqual(expect.objectContaining({ canonicalPath: expect.stringMatching(/Cycle\.TcTTO$/) }));
+    expect(edges(initial, "Cycle", "MAIN")).toMatchObject([{ usageKind: "task_entry" }]);
+    writeTask("NEXT");
+    const edited = engineering.plcSemanticIndex({ project: "Test" });
+    expect(edited.snapshotId).not.toBe(initial.snapshotId);
+    expect(edges(edited, "Cycle", "NEXT")).toMatchObject([{ usageKind: "task_entry" }]);
+    expect(edited.callers.has(symbol(edited, "MAIN").symbolId)).toBe(false);
+  });
+
+  it("keeps the selected PLC's traversal budget and coverage independent of unrelated system trees", () => {
+    const { write, manifest, service } = fixture();
+    write("Main.TcPOU", pou("MAIN", "PROGRAM MAIN\nVAR ready : BOOL; END_VAR"));
+    const plc = manifest(["Main.TcPOU"]);
+    const unrelatedPlc = manifest([], "Other.plcproj");
+    const leaves = Array.from({ length: 512 }, (_, i) => {
+      const file = "Unrelated" + i + ".xti";
+      write(file, "<TcSmItem/>");
+      return '<External File="' + file + '"/>';
+    }).join("");
+    write("Unrelated.xti", "<TcSmItem>" + leaves + "</TcSmItem>");
+    const unrelated = write("AUnrelated.tsproj", '<TcSmProject><External File="Unrelated.xti"/>' +
+      '<Project PrjFilePath="Other.plcproj"/></TcSmProject>');
+    const unclaimed = write("BUnclaimed.tsproj", '<TcSmProject><External File="Unrelated.xti"/></TcSmProject>');
+    write("Plc.xti", '<TcSmItem><Project PrjFilePath="Test.plcproj"/></TcSmItem>');
+    const system = write("ZMachine.tsproj", '<TcSmProject><Plc><Project File="Plc.xti"/></Plc>' +
+      '<Mappings><Link VarA="TIPC^MAIN.ready" VarB="TIID^Channel"/></Mappings>' +
+      '<Task Name="Cycle"><PouCall Name="MAIN"/></Task></TcSmProject>');
+    const index = service([unrelated, unclaimed, unrelatedPlc, plc, system]).plcSemanticIndex({ project: "Test" });
+    expect(usages(index, "MAIN.ready", "io_mapping")).toHaveLength(1);
+    expect(edges(index, "Cycle", "MAIN")).toMatchObject([{ usageKind: "task_entry" }]);
+    expect(index.coverage).toMatchObject({ status: "complete", skippedFiles: [] });
+    expect(index.manifest).toHaveLength(4);
   });
 
   it("reports qualified spelling without inventing a function block instance", () => {

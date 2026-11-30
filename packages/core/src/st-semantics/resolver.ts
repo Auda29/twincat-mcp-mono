@@ -29,11 +29,12 @@ const unique = (result: Lookup): Entry | undefined =>
 
 const typeKinds = new Set<SymbolKind>(["functionBlock", "interface", "dut_struct", "dut_enum", "dut_union", "dut_alias"]);
 const scopeKinds = new Set<SymbolKind>(["program", "functionBlock", "interface"]);
-const callable = new Set<SymbolKind>(["program", "functionBlock", "function", "method", "action"]);
+const callable = new Set<SymbolKind>(["program", "function", "method", "action"]);
+const instanceKinds = new Set<SymbolKind>(["variable", "field", "property"]);
 const assignments = new Set([":=", "REF=", "=>"]);
 const callLabels = new Set([":=", "=>"]);
 const instanceStorage = new Set(["VAR", "VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT", "VAR_STAT", "VAR_INST"]);
-const identifierLike = (token: StToken | undefined): token is StToken =>
+const identifierLike = (token: StToken | undefined): boolean =>
   token?.kind === "identifier" || token?.upper === "THIS" || token?.upper === "SUPER";
 
 export function hashIdentity(parts: readonly unknown[]): string {
@@ -83,10 +84,14 @@ export class ProjectResolver {
   projectTarget(spelling: string, kind: "task_entry" | "io_mapping"): Binding {
     const parts = spelling.split(".").map(part => part.toUpperCase());
     const allowed = (entry: Entry): boolean => kind === "task_entry" ? entry.symbol.kind === "program"
-      : ["variable", "field", "property"].includes(entry.symbol.kind);
-    let found: Lookup = { entries: this.top.get(parts[0]!) ?? [] };
-    if (parts.length === 1 && kind === "io_mapping") {
-      found = { entries: this.global.get(parts[0]!) ?? [] };
+      : instanceKinds.has(entry.symbol.kind);
+    const root = parts[0]!;
+    let found: Lookup = { entries: this.top.get(root) ?? [] };
+    if (kind === "io_mapping") {
+      found = { entries: [
+        ...found.entries.filter(entry => entry.symbol.kind === "program" || entry.symbol.kind === "gvl"),
+        ...(this.global.get(root) ?? []).filter(entry => entry.symbol.kind === "variable"),
+      ] };
     }
     for (const part of parts.slice(1)) {
       const entry = unique(found);
@@ -349,7 +354,15 @@ export class ProjectResolver {
         continue;
       }
 
-      let target = token.upper === "THIS" ? pou ? single(pou) : missing("unsupported_syntax")
+      const afterDot = tokens[index - 1]?.upper === ".";
+      const receiver = afterDot ? tokens[index - 2] : undefined;
+      const unsupportedReceiver = receiver !== undefined && (identifierLike(receiver) ||
+        ["literal", "string", "address"].includes(receiver.kind) ||
+        [")", "]", "^", "TRUE", "FALSE", "NULL"].includes(receiver.upper));
+      const expressionStart = afterDot && !unsupportedReceiver ? index - 1 : index;
+      let target = unsupportedReceiver ? missing("unsupported_syntax")
+        : afterDot ? { entries: this.global.get(token.upper) ?? [] }
+        : token.upper === "THIS" ? pou ? single(pou) : missing("unsupported_syntax")
         : token.upper === "SUPER" && pou ? this.baseScope(pou) : this.lexical(current, token.upper);
       let cursor = index;
       let chain = token.upper;
@@ -381,6 +394,7 @@ export class ProjectResolver {
         const memberDot = endCall === undefined ? after : endCall + 1;
         const hasMember = tokens[memberDot]?.upper === ".";
         const special = part.upper === "THIS" || part.upper === "SUPER";
+        const writeTarget = assignments.has(next?.upper ?? "") || outputs.has(expressionStart);
         if ((hasMember && tokens[memberDot + 1]?.kind !== "identifier") || (hasCall && endCall === undefined)) malformed = true;
         if (malformed) report(next ?? part, "Unsupported or incomplete postfix expression");
 
@@ -391,8 +405,9 @@ export class ProjectResolver {
           emit(part, "read", indirect ? resolution : binding(missing("unsupported_syntax"), part));
         } else {
           if (hasCall) {
-            const call = malformed ? missing("unsupported_syntax") : indirect ? missing("pointer_target") : this.callTarget(target, value);
-            if (entry && !callable.has(entry.symbol.kind)) emit(part, "read", resolution);
+            const call = malformed || unsupportedReceiver ? missing("unsupported_syntax")
+              : indirect ? missing("pointer_target") : this.callTarget(target, value);
+            if (entry && instanceKinds.has(entry.symbol.kind)) emit(part, "read", resolution);
             const resolvedCall = binding(call, part);
             emit(part, "call", spellingUnproved && resolvedCall.confidence === "exact_semantic"
               ? { ...resolvedCall, confidence: "qualified_match" } : resolvedCall);
@@ -404,11 +419,11 @@ export class ProjectResolver {
               argumentsAt(after + 1, endCall, spellingUnproved ? missing("unknown_symbol") : call);
             }
           } else {
-            const write = !hasMember && !indirect && (assignments.has(next?.upper ?? "") || outputs.has(index));
-            const usage = !hasMember && !indirect && addresses.has(index) ? "address_of" : write ? "write" : "read";
+            const write = !hasMember && !indirect && writeTarget;
+            const usage = !hasMember && !indirect && addresses.has(expressionStart) ? "address_of" : write ? "write" : "read";
             emit(part, usage, resolution);
-            if (entry?.symbol.kind === "property" && current.parsed.unit.ownerKey !== entry.parsed.unit.key &&
-                resolution.confidence === "exact_semantic") {
+            const implicitResult = cursor === index && !afterDot && current.parsed.unit.ownerKey === entry?.parsed.unit.key;
+            if (entry?.symbol.kind === "property" && !implicitResult && resolution.confidence === "exact_semantic") {
               const accessor = this.direct(entry, write ? "SET" : "GET");
               if (accessor.entries.length) {
                 emit(part, "call", binding(accessor, part));
@@ -420,15 +435,15 @@ export class ProjectResolver {
           }
         }
         if (indirect && !special && !hasMember) {
-          emit(indirect, hasCall ? "call" : assignments.has(next?.upper ?? "") ? "write" : "read",
-            binding(missing("pointer_target"), indirect));
+          emit(indirect, hasCall ? "call" : writeTarget ? "write" : "read",
+            binding(missing(unsupportedReceiver ? "unsupported_syntax" : "pointer_target"), indirect));
         }
         if (!hasMember || tokens[memberDot + 1]?.kind !== "identifier") break;
         cursor = memberDot + 1;
         handled.add(cursor);
         const member = tokens[cursor]!;
         chain += "." + member.upper;
-        if (malformed) target = missing("unsupported_syntax");
+        if (malformed || unsupportedReceiver) target = missing("unsupported_syntax");
         else if (part.conditional || conditionalTarget) target = missing("conditional_pragma");
         else if (special) {
           target = !pou || !indirect ? missing("unsupported_syntax")
@@ -474,6 +489,7 @@ export class ProjectResolver {
     const entry = unique(result);
     if (!entry) return result.entries.length || result.reason ? result : missing("external_library");
     if (callable.has(entry.symbol.kind)) return result;
+    if (!instanceKinds.has(entry.symbol.kind)) return missing("unsupported_syntax");
     const type = value ?? this.valueType(entry);
     if (type.wrappers.includes("pointer")) return missing("pointer_target");
     if (type.wrappers.length) return missing("unsupported_syntax");
