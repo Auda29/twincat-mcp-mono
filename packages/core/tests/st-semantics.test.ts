@@ -381,6 +381,41 @@ describe("saved TwinCAT ST semantic index", () => {
     expect(index.coverage.unresolved).toMatchObject([{ spelling: "Device.Value", confidence: "unresolved", usageKind: "io_mapping" }]);
   });
 
+  it("inherits an explicit unavailable PLC owner through external task files", () => {
+    const { write, manifest, service } = fixture();
+    write("GoodMain.TcPOU", pou("MAIN", "PROGRAM MAIN"));
+    const good = manifest(["GoodMain.TcPOU"], "Good.plcproj");
+    const task = write("Cycle.TcTTO", '<TcPlcObject><Task Name="Cycle"><PouCall Name="MAIN"/></Task></TcPlcObject>');
+    const system = write("Machine.tsproj", '<TcSmProject><Project PrjFilePath="Good.plcproj"/>' +
+      '<Project PrjFilePath="Missing.plcproj"><External File="Cycle.TcTTO"/></Project></TcSmProject>');
+    const index = service([good, system]).plcSemanticIndex({ project: "Machine" });
+    const main = symbol(index, "MAIN");
+    expect(main.projectId).toMatch(/good\.plcproj$/);
+    expect(index.callers.get(main.symbolId) ?? []).toEqual([]);
+    expect(index.coverage.unresolved).toContainEqual(expect.objectContaining({
+      sourceFile: task, spelling: "MAIN", usageKind: "task_entry", confidence: "unresolved",
+    }));
+  });
+
+  it("inherits a saved PLC owner through nested external files when program names collide", () => {
+    const { write, manifest, service } = fixture();
+    write("FirstMain.TcPOU", pou("MAIN", "PROGRAM MAIN"));
+    write("SecondMain.TcPOU", pou("MAIN", "PROGRAM MAIN"));
+    const first = manifest(["FirstMain.TcPOU"], "First.plcproj");
+    const second = manifest(["SecondMain.TcPOU"], "Second.plcproj");
+    write("Tasks.xti", '<TcSmItem><External File="Cycle.TcTTO"/></TcSmItem>');
+    write("Cycle.TcTTO", '<TcPlcObject><Task Name="Cycle"><PouCall Name="MAIN"/></Task></TcPlcObject>');
+    const system = write("Machine.tsproj", '<TcSmProject><Project PrjFilePath="First.plcproj">' +
+      '<External File="Tasks.xti"/></Project><Project PrjFilePath="Second.plcproj"/></TcSmProject>');
+    const index = service([first, second, system]).plcSemanticIndex({ project: "Machine" });
+    const programs = index.symbols.filter(entry => entry.qualifiedName === "MAIN");
+    expect(programs).toHaveLength(2);
+    for (const program of programs) {
+      const callers = index.callers.get(program.symbolId) ?? [];
+      expect(callers).toHaveLength(program.projectId.endsWith("first.plcproj") ? 1 : 0);
+    }
+  });
+
   it("indexes task calls and tracks snapshot changes in system-only TcTTO files", () => {
     const { write, manifest, service } = fixture();
     write("Main.TcPOU", pou("MAIN", "PROGRAM MAIN"));
@@ -412,12 +447,12 @@ describe("saved TwinCAT ST semantic index", () => {
       write(file, "<TcSmItem/>");
       return '<External File="' + file + '"/>';
     }).join("");
-    write("Unrelated.xti", "<TcSmItem>" + leaves + "</TcSmItem>");
-    const unrelated = write("AUnrelated.tsproj", '<TcSmProject><External File="Unrelated.xti"/>' +
-      '<Project PrjFilePath="Other.plcproj"/></TcSmProject>');
-    const unclaimed = write("BUnclaimed.tsproj", '<TcSmProject><External File="Unrelated.xti"/></TcSmProject>');
+    write("Unrelated.xti", '<TcSmItem><Project PrjFilePath="Other.plcproj"/>' + leaves +
+      '<External File="MissingUnrelated.xti"/></TcSmItem>');
+    const unrelated = write("AUnrelated.tsproj", '<TcSmProject><External File="Unrelated.xti"/></TcSmProject>');
+    const unclaimed = write("BUnclaimed.tsproj", "<TcSmProject/>");
     write("Plc.xti", '<TcSmItem><Project PrjFilePath="Test.plcproj"/></TcSmItem>');
-    const system = write("ZMachine.tsproj", '<TcSmProject><Plc><Project File="Plc.xti"/></Plc>' +
+    const system = write("ZMachine.tsproj", '<TcSmProject><External File="Plc.xti"/>' +
       '<Mappings><Link VarA="TIPC^MAIN.ready" VarB="TIID^Channel"/></Mappings>' +
       '<Task Name="Cycle"><PouCall Name="MAIN"/></Task></TcSmProject>');
     const index = service([unrelated, unclaimed, unrelatedPlc, plc, system]).plcSemanticIndex({ project: "Test" });
@@ -425,6 +460,24 @@ describe("saved TwinCAT ST semantic index", () => {
     expect(edges(index, "Cycle", "MAIN")).toMatchObject([{ usageKind: "task_entry" }]);
     expect(index.coverage).toMatchObject({ status: "complete", skippedFiles: [] });
     expect(index.manifest).toHaveLength(4);
+  });
+
+  it("finds a PLC's owning system through External XTI without a shared solution", () => {
+    const { write, manifest, service } = fixture();
+    write("PLC/Main.TcPOU", pou("MAIN", "PROGRAM MAIN\nVAR ready : BOOL; END_VAR"));
+    const plc = manifest(["Main.TcPOU"], "PLC/Test.plcproj");
+    const xti = write("Plc.xti", '<TcSmItem><Project PrjFilePath="PLC/Test.plcproj"/></TcSmItem>');
+    const system = write("Machine.tsproj", '<TcSmProject><External File="Plc.xti"/>' +
+      '<Mappings><Link VarA="TIPC^MAIN.ready" VarB="TIID^Channel"/></Mappings>' +
+      '<Task Name="Cycle"><PouCall Name="MAIN"/></Task></TcSmProject>');
+    const index = service([plc, system]).plcSemanticIndex({ project: "Test" });
+    expect(index.manifest).toEqual(expect.arrayContaining([
+      expect.objectContaining({ canonicalPath: system }),
+      expect.objectContaining({ canonicalPath: xti }),
+    ]));
+    expect(edges(index, "Cycle", "MAIN")).toMatchObject([{ usageKind: "task_entry" }]);
+    expect(usages(index, "MAIN.ready", "io_mapping")).toHaveLength(1);
+    expect(index.coverage).toMatchObject({ status: "complete", skippedFiles: [] });
   });
 
   it("reports qualified spelling without inventing a function block instance", () => {

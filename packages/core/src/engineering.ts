@@ -1150,19 +1150,23 @@ function* projectFileReferences(
   predicate: (path: string, elementName: string) => boolean,
   includeMissing = false,
   findContainedFile = containedFile,
-): Generator<string> {
-  function* visit(element: Record<string, unknown>, name: string): Generator<string> {
+  trackPlcOwner = false,
+): Generator<{ path: string; plcOwner: SavedPlcOwner }> {
+  function* visit(element: Record<string, unknown>, name: string, inheritedPlc: SavedPlcOwner):
+    Generator<{ path: string; plcOwner: SavedPlcOwner }> {
+    const owner = trackPlcOwner ? savedPlcOwner(element, name, file.path, projectFile, root, findContainedFile) : undefined;
+    const plcOwner = owner === undefined ? inheritedPlc : owner;
     for (const [key, value] of Object.entries(element)) {
       if (key.startsWith("@") && typeof value === "string" && predicate(value, name)) {
         const path = referencePath(value, file.path, projectFile, root, name, includeMissing, findContainedFile);
-        if (path !== undefined) yield path;
+        if (path !== undefined) yield { path, plcOwner };
       }
     }
     for (const [name] of childElementEntries(element)) {
-      for (const child of xmlChildren(element, name)) yield* visit(child, name);
+      for (const child of xmlChildren(element, name)) yield* visit(child, name, plcOwner);
     }
   }
-  yield* visit(file.xml, "");
+  yield* visit(file.xml, "", undefined);
 }
 
 function collectFileReferences(
@@ -1173,7 +1177,7 @@ function collectFileReferences(
   limit = MAX_REFERENCED_PROJECT_FILES,
 ): Set<string> {
   const references = new Set<string>();
-  for (const reference of projectFileReferences(file, projectFile, root, predicate)) {
+  for (const { path: reference } of projectFileReferences(file, projectFile, root, predicate)) {
     references.add(reference);
     if (references.size >= limit) break;
   }
@@ -1220,7 +1224,7 @@ function* walkProjectXml(
     if (!file) return;
 
     yield file;
-    for (const reference of projectFileReferences(file, projectFile, root, predicate)) {
+    for (const { path: reference } of projectFileReferences(file, projectFile, root, predicate)) {
       yield* visit(reference, file);
       if (budget.truncated) return;
     }
@@ -1313,12 +1317,12 @@ function savedTask(
 type SavedPlcOwner = string | null | undefined;
 
 function savedPlcOwner(element: Record<string, unknown>, name: string, source: string,
-  projectFile: string, root: string): SavedPlcOwner {
+  projectFile: string, root: string, findContainedFile = containedFile): SavedPlcOwner {
   if (name !== "Project" && name !== "Instance" && name !== "Task" && name !== "TaskPouOid") return undefined;
   const reference = xmlSetting(element, "PlcProjectFile", "PrjFilePath");
   if (reference === undefined || (name === "Project" && !/\.plcproj$/i.test(reference))) return undefined;
-  const path = referencePath(reference, source, projectFile, root, name);
-  return (path && containedFile(path, root)) ?? null;
+  const path = referencePath(reference, source, projectFile, root, name, false, findContainedFile);
+  return (path && findContainedFile(path, root)) ?? null;
 }
 
 interface TaskAssignment {
@@ -1334,6 +1338,7 @@ function* taskAssignments(
   file: ProjectXmlFile,
   projectFile: string,
   root: string,
+  fileOwner: SavedPlcOwner = /\.plcproj$/i.test(file.path) ? file.canonicalPath : undefined,
 ): Generator<TaskAssignment> {
   function* visit(element: Record<string, unknown>, name: string, inheritedPlc: SavedPlcOwner): Generator<TaskAssignment> {
     const owner = savedPlcOwner(element, name, file.path, projectFile, root);
@@ -1369,7 +1374,7 @@ function* taskAssignments(
       for (const child of xmlChildren(element, childName)) yield* visit(child, childName, plc);
     }
   }
-  yield* visit(file.xml, "", /\.plcproj$/i.test(file.path) ? file.canonicalPath : undefined);
+  yield* visit(file.xml, "", fileOwner);
 }
 
 function taskId(value: string | undefined): string | undefined {
@@ -2110,6 +2115,7 @@ function savedSemanticBindings(
   projectRoot: string,
   root: string,
   indexedPlcTasks?: ReadonlyMap<string, string | null>,
+  externalPlcOwners?: ReadonlyMap<string, string | null>,
 ): ProjectBinding[] {
   const bindings: ProjectBinding[] = [];
   const tasks: (NonNullable<ProjectBinding["task"]> & {
@@ -2130,6 +2136,11 @@ function savedSemanticBindings(
     if (path === null) return [];
     const id = byPlcPath.get(path);
     return id ? [id] : [];
+  };
+  const fileOwner = (file: ProjectXmlFile): SavedPlcOwner => {
+    if (/\.plcproj$/i.test(file.path)) return file.canonicalPath;
+    const owner = externalPlcOwners?.get(file.canonicalPath);
+    return owner === undefined ? indexedPlcTasks?.get(file.canonicalPath) : owner;
   };
   for (const path of byPlcPath.keys()) addAlias(projectName(path), path);
 
@@ -2166,14 +2177,13 @@ function savedSemanticBindings(
         for (const child of xmlChildren(element, childName)) visit(child, childName, plc);
       }
     }
-    const fileOwner = /\.plcproj$/i.test(file.path) ? file.canonicalPath : indexedPlcTasks?.get(file.canonicalPath);
-    visit(file.xml, "", fileOwner);
+    visit(file.xml, "", fileOwner(file));
   }
 
   for (const file of files) {
     // Instance names alone identify PLC instances. Only saved program names
     // establish task-entry edges through a System Manager assignment.
-    for (const assignment of taskAssignments(file, projectRoot, root)) {
+    for (const assignment of taskAssignments(file, projectRoot, root, fileOwner(file))) {
       if (!assignment.programName) continue;
       const oid = taskId(assignment.instance.taskPouOid);
       const named = assignment.taskName?.toLowerCase();
@@ -2495,18 +2505,28 @@ export class EngineeringService {
       files.set(canonicalPath, file);
       return file;
     };
-    const walk = (start: string, root: string, system: boolean): Map<string, string> => {
+    const walk = (start: string, root: string, externalPlcOwners?: Map<string, string | null>): Map<string, string> => {
+      const system = externalPlcOwners !== undefined;
       const visited = new Map<string, string>();
-      function visit(path: string): void {
+      function visit(path: string, plcOwner?: SavedPlcOwner): void {
         const file = read(path, root);
-        if (!file || visited.has(file.canonicalPath)) return;
-        visited.set(file.canonicalPath, path);
+        if (!file) return;
+        const visitedPath = visited.get(file.canonicalPath);
+        if (visitedPath !== undefined) {
+          const previous = externalPlcOwners?.get(file.canonicalPath);
+          if (visitedPath === start || plcOwner === undefined || previous === plcOwner || previous === null) return;
+          // Revisit when more ownership evidence arrives. Conflicting explicit owners cannot bind a definite edge.
+          if (previous !== undefined) plcOwner = null;
+        } else {
+          visited.set(file.canonicalPath, path);
+        }
+        if (plcOwner !== undefined) externalPlcOwners?.set(file.canonicalPath, plcOwner);
         if (!file.metadata || (system && /\.plcproj$/i.test(path))) return;
         const include = system ? isSemanticFileReference : (reference: string): boolean =>
           isSemanticSourceFile(reference) || /\.tctto$/i.test(reference);
-        const refs = projectFileReferences({ path, xml: file.metadata }, start, root, include, true, findContainedFile);
-        for (const reference of refs) {
-          visit(reference);
+        const refs = projectFileReferences({ path, xml: file.metadata }, start, root, include, true, findContainedFile, system);
+        for (const { path: reference, plcOwner: localOwner } of refs) {
+          visit(reference, localOwner === undefined ? plcOwner : localOwner);
           if (skipped.get(reference)?.reason === "file_budget") break;
         }
       }
@@ -2529,7 +2549,7 @@ export class EngineeringService {
       if (previous) return previous;
       const configured = plcProjects.find(project => containedFile(project.path, this.projectRoot(project)) === canonical);
       const projectId = configured?.id ?? `configuredProjectFiles:${canonical.toLowerCase()}`;
-      const scoped = walk(path, root, false);
+      const scoped = walk(path, root);
       const projectFiles = [...scoped.keys()].sort(compareText).map(file => files.get(file)!);
       scopeByPath.set(canonical, projectId);
       scopes.set(projectId, { projectId, files: projectFiles });
@@ -2558,29 +2578,38 @@ export class EngineeringService {
     };
 
     const probePlcReferences = (project: EngineeringProjectSummary): Set<string> | undefined => {
-      // Only read the system document and split PLC configurations when checking ownership.
+      // Probe system XML without spending the selected PLC's semantic file budget.
       const root = this.projectRoot(project);
       const visited = new Set<string>();
       let plcs: Set<string> | undefined;
+      let truncated = false;
       const visit = (path: string): void => {
-        const canonicalPath = containedFile(path, root);
-        if (!canonicalPath || visited.has(canonicalPath) || visited.size >= MAX_PROJECT_XML_FILES) return;
+        const canonicalPath = findContainedFile(path, root);
+        if (!canonicalPath || visited.has(canonicalPath)) return;
+        if (visited.size >= MAX_PROJECT_XML_FILES) {
+          truncated = true;
+          return;
+        }
         visited.add(canonicalPath);
         const file = loadFile(canonicalPath, path);
         if (!file.metadata) return;
         const source = { path, xml: file.metadata };
-        const references = projectFileReferences(source, project.path, root, reference => /\.plcproj$/i.test(reference), true);
-        for (const plc of references) {
+        const references = projectFileReferences(source, project.path, root,
+          reference => /\.plcproj$/i.test(reference), true, findContainedFile);
+        for (const { path: plc } of references) {
           plcs ??= new Set();
-          const canonical = containedFile(plc, root);
+          const canonical = findContainedFile(plc, root);
           if (canonical) plcs.add(canonical);
         }
-        const configs = projectFileReferences(source, project.path, root,
-          (reference, element) => (element === "Project" || element === "Plc") && /\.(xti|xml|xtp)$/i.test(reference));
-        for (const config of configs) visit(config);
+        const configs = projectFileReferences(source, project.path, root, isXmlReference, false, findContainedFile);
+        for (const { path: config } of configs) {
+          visit(config);
+          if (truncated) break;
+        }
       };
       visit(project.path);
-      return plcs;
+      // An incomplete probe cannot establish that the system has no explicit PLC owner.
+      return plcs ?? (truncated ? new Set() : undefined);
     };
 
     for (const project of explicitPlcs) addPlc(project.path, this.projectRoot(project));
@@ -2593,7 +2622,13 @@ export class EngineeringService {
         for (const path of references ?? []) claimedPlcs.add(path);
       }
     }
-    const systemBindings: { metadata: ProjectXmlFile[]; projectIds: string[]; path: string; root: string }[] = [];
+    const systemBindings: {
+      metadata: ProjectXmlFile[];
+      projectIds: string[];
+      path: string;
+      root: string;
+      externalPlcOwners: Map<string, string | null>;
+    }[] = [];
     for (const project of systems) {
       const isSelected = selected(project);
       const root = this.projectRoot(project);
@@ -2605,7 +2640,8 @@ export class EngineeringService {
         const candidates = references ?? inferPlcs().map(([path]) => path);
         if (![...candidates].some(path => scopeByPath.has(path))) continue;
       }
-      const systemFiles = walk(project.path, root, true);
+      const externalPlcOwners = new Map<string, string | null>();
+      const systemFiles = walk(project.path, root, externalPlcOwners);
       const linkedPlcs = new Map([...systemFiles].filter(([path]) => /\.plcproj$/i.test(path))
         .map(([canonical, path]) => [canonical, { path, root }]));
       if (!linkedPlcs.size && (isSelected || references === undefined)) {
@@ -2624,10 +2660,10 @@ export class EngineeringService {
         const xml = files.get(canonicalPath)?.metadata;
         if (xml) metadata.push({ path, canonicalPath, xml });
       }
-      systemBindings.push({ metadata, projectIds: bindingScope, path: project.path, root });
+      systemBindings.push({ metadata, projectIds: bindingScope, path: project.path, root, externalPlcOwners });
     }
-    for (const { metadata, projectIds, path, root } of systemBindings) {
-      bindings.push(...savedSemanticBindings(metadata, projectIds, scopeByPath, path, root, indexedPlcTasks));
+    for (const { metadata, projectIds, path, root, externalPlcOwners } of systemBindings) {
+      bindings.push(...savedSemanticBindings(metadata, projectIds, scopeByPath, path, root, indexedPlcTasks, externalPlcOwners));
     }
 
     for (const project of discovered.filter(project => selected(project) && /\.(tctto|sln)$/i.test(project.path))) {

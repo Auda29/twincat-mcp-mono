@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach } from "vitest";
 import { EngineeringService } from "../src/index.js";
 
@@ -15,6 +15,7 @@ export function fixture() {
   roots.push(root);
   const write = (name: string, contents: string | Buffer): string => {
     const file = join(root, name);
+    mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, contents);
     return file;
   };

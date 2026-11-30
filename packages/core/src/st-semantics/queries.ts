@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { compareText } from "./index.js";
 import type { SemanticIndex, SemanticReference, SemanticSymbol, SymbolKind, UnresolvedReason, UsageKind } from "./model.js";
 import { hashIdentity } from "./resolver.js";
@@ -103,6 +104,17 @@ interface QueryCursor {
   readonly offset: number;
 }
 
+const cursorKey = randomBytes(32);
+
+function cursorTag({ v, snapshotId, queryHash, offset }: QueryCursor): Buffer {
+  return createHmac("sha256", cursorKey).update(JSON.stringify([v, snapshotId, queryHash, offset])).digest();
+}
+
+function encodeCursor(cursor: QueryCursor): string {
+  const tag = cursorTag(cursor).toString("hex");
+  return Buffer.from(JSON.stringify({ ...cursor, tag })).toString("base64url");
+}
+
 function decodeCursor(cursor: string): QueryCursor {
   if (typeof cursor !== "string" || cursor.length > 512 || !/^[A-Za-z0-9_-]+$/.test(cursor)) {
     throw new Error("Malformed semantic query cursor.");
@@ -110,11 +122,14 @@ function decodeCursor(cursor: string): QueryCursor {
   try {
     const bytes = Buffer.from(cursor, "base64url");
     if (bytes.toString("base64url") !== cursor) throw new Error();
-    const value = JSON.parse(bytes.toString("utf8")) as Partial<QueryCursor>;
+    const value = JSON.parse(bytes.toString("utf8")) as Partial<QueryCursor & { tag: string }>;
     if (value.v === 1 && typeof value.snapshotId === "string" && /^[a-f0-9]{64}$/.test(value.snapshotId) &&
         typeof value.queryHash === "string" && /^[a-f0-9]{64}$/.test(value.queryHash) &&
-        Number.isSafeInteger(value.offset) && value.offset! > 0 && Object.keys(value).length === 4) {
-      return value as QueryCursor;
+        typeof value.offset === "number" && Number.isSafeInteger(value.offset) && value.offset > 0 &&
+        typeof value.tag === "string" && /^[a-f0-9]{64}$/.test(value.tag) && Object.keys(value).length === 5) {
+      const { v, snapshotId, queryHash, offset, tag } = value;
+      const payload = { v, snapshotId, queryHash, offset };
+      if (timingSafeEqual(cursorTag(payload), Buffer.from(tag, "hex"))) return payload;
     }
   } catch {
     // Invalid base64url or JSON payloads share the same public error.
@@ -270,9 +285,9 @@ function startQuery(index: SemanticIndex, input: PlcFindReferencesInput,
       if (continuation && offset >= total) throw new Error("Malformed semantic query cursor offset.");
       const end = offset + limit;
       const truncated = end < total;
-      const nextCursor = truncated ? Buffer.from(JSON.stringify({
+      const nextCursor = truncated ? encodeCursor({
         v: 1, snapshotId: index.snapshotId, queryHash, offset: end,
-      } satisfies QueryCursor)).toString("base64url") : undefined;
+      }) : undefined;
       return { items: items.slice(offset, end).map(format), total, truncated, ...(nextCursor ? { nextCursor } : {}) };
     },
   };
