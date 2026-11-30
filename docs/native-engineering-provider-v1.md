@@ -10,37 +10,38 @@ present; the fifteen-tool development catalog requires trusted in-code
 `enableDevelopmentSourceTools:true` in those published artifacts. Native
 development factories remain opt-in host APIs.
 
-The Assistant Editor profile can launch an owned child with the single
-argument `--host-editor-bootstrap-stdin`. It authenticates the same stdin
-bootstrap and pipe as `--host-bootstrap-stdin`, then adds seven source tools
-to the nine build, session and diagnostic tools.
+All four Assistant-owned profiles share the stdin bootstrap and authenticated
+pipe. Analysis (`--host-analysis-bootstrap-stdin`) exposes six read-only
+session, project association, source and IDE snapshot tools. Build
+(`--host-bootstrap-stdin`) adds `plc_build_project` and four build-operation
+tools. Editor (`--host-editor-bootstrap-stdin`) adds these five tools to Build.
 
-- `plc_source_targets`
-- `plc_source_read`
 - `plc_source_preview`
 - `plc_source_apply`
 - `plc_source_rollback`
 - `plc_source_journal`
 - `plc_source_create`
 
-Build and Editor modes operate without ADS. The Editor profile supports
-Automation Interface ST editing and creation when the native host supplies the
-required callbacks and interop types. An eligible open XML buffer supports
-preview, apply and rollback. The attached TwinCAT ST editor view provides
-read-only previews. Apply and rollback require verified source images and a
-separate native approval. For `source.create`, the approval binds the exact
-request, target path and kind, expiry, and canonical creation JSON with
-normalized initial text and effective defaults.
+Analysis, Build and Editor operate without ADS. Source observations require
+the native host's source accessors. Editor supports Automation Interface ST
+editing and creation with the required callbacks and interop types. An eligible
+open XML buffer supports preview, apply and rollback. The attached TwinCAT ST
+editor view provides read-only previews. Apply and rollback require verified
+source images and a separate native approval. For `source.create`, the approval
+binds the exact request, target path and kind, expiry, and canonical creation
+JSON with normalized initial text and effective defaults.
 
-The Debug child mode `--host-debug-bootstrap-stdin` exposes the
-nine build/session/diagnostic tools plus six read-only PLC tools.
+Debug (`--host-debug-bootstrap-stdin`) adds nine read-only ADS tools to Build.
 
-- `plc_debug_state`
-- `plc_debug_read`
-- `plc_debug_wait_until`
-- `plc_debug_watch`
-- `plc_debug_unwatch`
-- `plc_debug_list_watches`
+- `plc_state`
+- `plc_read`
+- `plc_wait_until`
+- `plc_watch`
+- `plc_unwatch`
+- `plc_list_watches`
+- `plc_list_symbols`
+- `plc_describe_symbol`
+- `target_info`
 
 A Debug tool sends `debug.context` with empty arguments on the authenticated
 host channel, using the same correlated session, operation and context envelope.
@@ -65,7 +66,7 @@ Changing the profile, chat, bound project, mapping or configured target revokes
 approval. A logged-out, stale or unverified session must return a refusal.
 The grant records host policy and is not an automated attestation of the
 login's ADS endpoint. A grant's scope, identity or endpoint change discards
-in-flight read results. `plc_debug_state` reports `symbolScope: "all"` for that
+in-flight read results. `plc_state` reports `symbolScope: "all"` for that
 scope, or the allowlisted `symbols` array for compatibility.
 
 The child checks the grant before opening ADS, before each approved symbol
@@ -251,7 +252,8 @@ at creation, retaining successes, nulls and failures for its lifetime:
   `EnvDTE.Window`, `EnvDTE.OutputWindow`, `EnvDTE.OutputWindowPanes`,
   `EnvDTE.OutputWindowPane`, `EnvDTE.TextDocument`, `EnvDTE.TextPoint`,
   `EnvDTE.EditPoint`.
-- `EnvDTE80.SolutionConfiguration2`.
+- `EnvDTE80.SolutionConfiguration2`, `EnvDTE80.DTE2`, `EnvDTE80.ToolWindows`,
+  `EnvDTE80.ErrorList`, `EnvDTE80.ErrorItems` and `EnvDTE80.ErrorItem`.
 - `TCatSysManagerLib.ITcSysManager`, `TCatSysManagerLib.ITcSmTreeItem`,
   `TCatSysManagerLib.ITcSysManager7`, `TCatSysManagerLib.ITcConfigManager`,
   `TCatSysManagerLib.ITcProjectRoot`, `TCatSysManagerLib.ITcPlcDeclaration`,
@@ -260,8 +262,8 @@ at creation, retaining successes, nulls and failures for its lifetime:
 An accepted value is an actual nongeneric public interface Type with the exact
 ordinal FullName, from an assembly already execution-loaded before callback
 capture. Wrappers, dynamic and reflection-only types are rejected. One exact
-Assembly instance must own the supplied EnvDTE family, and one must own all
-supplied TwinCAT interfaces. The EnvDTE80 platform interface must inherit the
+Assembly instance must own each supplied family of EnvDTE, EnvDTE80 Error
+List and TwinCAT interfaces. The EnvDTE80 platform interface must inherit the
 exact selected EnvDTE SolutionConfiguration type. `IsImport` is not required
 universally because the event interface is managed event plumbing. Missing
 optional output/platform types fail their dependent use, not unrelated
@@ -353,7 +355,8 @@ Errors are sanitized and do not expose capability or approval material.
 
 Operations include `session.ping`, `session.describe`, `project.association`,
 `build.start`, `operation.get`, `operation.cancel`,
-`diagnostics.read`, `diagnostics.navigate`, `output.read`, `source.targets`, `source.read`, `source.preview`,
+`diagnostics.read`, `diagnostics.navigate`, `output.read`, `ide.diagnostics.read`, `ide.output.read`,
+`source.targets`, `source.read`, `source.preview`,
 `source.apply`, `source.rollback`, `source.journal` and `source.create`.
 `build.start`, `source.apply`, `source.rollback` and `source.create` require explicit native approval. Read calls cannot trigger
 builds or mutation. `operation.get` and `operation.cancel` use a distinct
@@ -363,6 +366,24 @@ must return `unsupported`, not simulated success. A build returns `accepted`
 and is subsequently queried by its operation UUID. Diagnostics and output
 must identify their owning build UUID and never label unrelated IDE Error List
 entries as fresh. Results are bounded and include truncation indicators.
+
+The IDE snapshots use separate host operations and put their payload in
+`result`. Their provenance records the observed context and source without a
+build operation ID.
+
+- `ide.diagnostics.read` accepts `{ severity?, limit? }`. Severity defaults to
+  `all` and can be `error`, `warning` or `message`. The limit defaults to 50
+  and accepts integers from 1 through 100. The host inspects up to 500 Error
+  List entries. `totalObserved` counts the matches encountered, including one
+  extra match when the limit is exceeded. `truncated` also covers inspection
+  ending before the list is exhausted. Missing authoritative Error List types
+  or entries return `unsupported / ide_error_list_unavailable`.
+- `ide.output.read` accepts `{}` and returns `{ text, truncated, available }`
+  with the most recent 64 KiB of UTF-8 Build Output text. An unavailable pane
+  returns `unsupported / ide_output_unavailable`.
+
+Both operations recheck the host binding after capture. The build-owned
+`diagnostics.read` and `output.read` require the explicit build operation ID.
 
 All calls revalidate every context field immediately before accessing the IDE.
 Effectful operation UUID reuse with different request content is refused; a

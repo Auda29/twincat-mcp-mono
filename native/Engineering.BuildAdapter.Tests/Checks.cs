@@ -54,7 +54,63 @@ sealed class Build : SolutionBuild
     public void BuildProject(string configuration, string project, bool wait) { Configuration = configuration; Project = project; Wait = wait; Calls++; }
 }
 sealed class SolutionFixture : Solution { public string FullName {get;set;} public bool Saved {get;set;} public Projects Projects {get;set;} public SolutionBuild SolutionBuild {get;set;} }
-sealed class DteFixture : DTE { public Events Events {get;set;} public Solution Solution {get;set;} public Documents Documents {get;set;} }
+sealed class DteFixture : DTE, EnvDTE80.DTE2
+{
+    public Events Events {get;set;}
+    public Solution Solution {get;set;}
+    public Documents Documents {get;set;}
+    public Windows Windows {get;set;}
+    internal Func<EnvDTE80.ToolWindows> ReadToolWindows;
+    public EnvDTE80.ToolWindows ToolWindows { get { return ReadToolWindows?.Invoke(); } }
+}
+
+sealed class OutputFixture : Windows, Window, OutputWindow, OutputWindowPanes, OutputWindowPane, TextDocument
+{
+    internal string Text;
+    internal bool PaneAvailable = true;
+    internal int LastReadLength;
+    Window Windows.Item(object index) { return (string)index == "{34E76E81-EE4A-11D0-AE2E-00A0C90FFFC3}" ? this : null; }
+    OutputWindowPane OutputWindowPanes.Item(object index) { return PaneAvailable && (string)index == "{1BD8A850-02D1-11D1-BEE7-00A0C913D1F8}" ? this : null; }
+    public object Object { get { return this; } }
+    public OutputWindowPanes OutputWindowPanes { get { return this; } }
+    public TextDocument TextDocument { get { return this; } }
+    public TextPoint StartPoint { get { return new Point(this, 1); } }
+    public TextPoint EndPoint { get { return new Point(this, Text.Length + 1); } }
+
+    private sealed class Point : EditPoint
+    {
+        private readonly OutputFixture output;
+        public int AbsoluteCharOffset {get; private set;}
+        internal Point(OutputFixture output, int offset) { this.output = output; AbsoluteCharOffset = offset; }
+        public EditPoint CreateEditPoint() { return new Point(output, AbsoluteCharOffset); }
+        public void MoveToAbsoluteOffset(int offset) { AbsoluteCharOffset = offset; }
+        public string GetText(object point)
+        {
+            output.LastReadLength = ((TextPoint)point).AbsoluteCharOffset - AbsoluteCharOffset;
+            return output.Text.Substring(AbsoluteCharOffset - 1, output.LastReadLength);
+        }
+    }
+}
+
+sealed class ErrorListFixture : EnvDTE80.ToolWindows, EnvDTE80.ErrorList, EnvDTE80.ErrorItems
+{
+    internal int ReadCount;
+    internal Func<int, EnvDTE80.ErrorItem> ReadItem;
+    public EnvDTE80.ErrorList ErrorList { get { return this; } }
+    public EnvDTE80.ErrorItems ErrorItems { get { return this; } }
+    public int Count {get;set;}
+    public EnvDTE80.ErrorItem Item(object index) { ReadCount++; return ReadItem((int)index); }
+}
+
+sealed class DiagnosticFixture : EnvDTE80.ErrorItem
+{
+    public EnvDTE80.vsBuildErrorLevel ErrorLevel {get;set;}
+    public string Description { get { return new string('d', 600); } }
+    public string FileName { get { return "Main.TcPOU"; } }
+    public int Line { get { return 42; } }
+    public int Column { get { return 7; } }
+    public string Project { get { return "FixturePLC"; } }
+}
 sealed class TcManager : ITcSysManager, ITcSysManager7, ITcSysManager2
 {
     public object ConfigurationManager {get;set;}
@@ -112,6 +168,88 @@ static class Checks
         dependencyOwner.UniqueName = plc;
         dependencyOwner.UniqueNameError = null;
     }
+
+    static void CheckIdeSnapshots(DteFixture dte, EngineeringInteropTypes trusted, HostContext host, EventsFixture events)
+    {
+        var current = host;
+        var levels = new[] { EnvDTE80.vsBuildErrorLevel.vsBuildErrorLevelHigh,
+            EnvDTE80.vsBuildErrorLevel.vsBuildErrorLevelMedium, EnvDTE80.vsBuildErrorLevel.vsBuildErrorLevelLow };
+        var errorList = new ErrorListFixture {
+            Count = 4, ReadItem = index => new DiagnosticFixture { ErrorLevel = levels[(index - 1) % levels.Length] }
+        };
+        var output = new OutputFixture { Text = "small pane output" };
+        dte.ReadToolWindows = () => errorList;
+        dte.Windows = output;
+        using (var provider = new EngineeringProvider(dte, _ => false, () => current,
+            _ => throw new Exception("Snapshot must not request approval"), new Inline(), interopTypes: trusted))
+        {
+            var json = new JavaScriptSerializer();
+            Dictionary<string, object> Dispatch(string operation, object arguments)
+            {
+                var request = json.Serialize(new { protocolVersion = 1, sessionId = host.SessionId, operationId = Guid.NewGuid(), operation,
+                    expected = new { idePid = host.IdePid, ideStartedUtc = host.IdeStartedUtc.ToString("o"), solutionFile = host.SolutionFile,
+                        projectFile = host.ProjectFile, contextEpoch = host.ContextEpoch }, arguments });
+                var response = Fields(json.DeserializeObject(provider.DispatchAsync(request, CancellationToken.None).GetAwaiter().GetResult()));
+                Require(!response.ContainsKey("diagnostics") && !response.ContainsKey("output") &&
+                    !Fields(response["provenance"]).ContainsKey("buildOperationId"), "snapshots do not carry build evidence");
+                return response;
+            }
+            var all = Dispatch("ide.diagnostics.read", new { });
+            var allResult = Fields(all["result"]);
+            var rows = ((object[])allResult["items"]).Select(Fields).ToArray();
+            Require((string)all["status"] == "succeeded" && (string)Fields(all["provenance"])["source"] == "ide_error_list_snapshot" &&
+                (string)allResult["severityFilter"] == "all" && !(bool)allResult["truncated"] && (int)allResult["totalObserved"] == 4,
+                "default Error List snapshot");
+            Require(rows.Select(r => (string)r["severity"]).SequenceEqual(new[] { "error", "warning", "message", "error" }) &&
+                ((string)rows[0]["description"]).Length == 512 && (string)rows[0]["fileName"] == "Main.TcPOU" &&
+                (int)rows[0]["line"] == 42 && (int)rows[0]["column"] == 7 && (string)rows[0]["project"] == "FixturePLC",
+                "mapped and bounded Error List item fields");
+            var filtered = Fields(Dispatch("ide.diagnostics.read", new { severity = "error", limit = 1 })["result"]);
+            Require((string)filtered["severityFilter"] == "error" && ((object[])filtered["items"]).Length == 1 &&
+                (int)filtered["totalObserved"] == 2 && (bool)filtered["truncated"], "filtered Error List reports another match");
+            var exact = Fields(Dispatch("ide.diagnostics.read", new { severity = "warning", limit = 1 })["result"]);
+            Require((int)exact["totalObserved"] == 1 && !(bool)exact["truncated"], "an exact filtered page is complete");
+            errorList.Count = int.MaxValue; errorList.ReadCount = 0;
+            errorList.ReadItem = _ => new DiagnosticFixture { ErrorLevel = EnvDTE80.vsBuildErrorLevel.vsBuildErrorLevelHigh };
+            var budget = Fields(Dispatch("ide.diagnostics.read", new { severity = "message" })["result"]);
+            Require((int)budget["totalObserved"] == 0 && (bool)budget["truncated"] && errorList.ReadCount == 500,
+                "large Error List traversal is bounded even without matches");
+
+            var pane = Dispatch("ide.output.read", new { });
+            var paneResult = Fields(pane["result"]);
+            Require((string)Fields(pane["provenance"])["source"] == "ide_output_snapshot" && (bool)paneResult["available"] &&
+                !(bool)paneResult["truncated"] && (string)paneResult["text"] == output.Text, "short Build Output snapshot");
+            output.Text = new string('a', 600000) + new string((char)0x00e9, 40000) + "latest";
+            var tail = Fields(Dispatch("ide.output.read", new { })["result"]);
+            Require((bool)tail["truncated"] && output.LastReadLength == 65536 &&
+                (string)tail["text"] == new string((char)0x00e9, 32765) + "latest", "bounded UTF-8 tail retains latest output");
+            Require(events.HandlerCount == 0, "reading IDE snapshots never subscribes to build events");
+            using (var adapter = new BuildDteAdapter(dte, trusted))
+            {
+                Require(adapter.ReadOutput() == null, "build capture retains its original oversized output policy");
+                output.Text = new string('a', 70000);
+                Require(adapter.ReadOutput() == output.Text, "build capture still reads complete output within its own bound");
+            }
+            output.PaneAvailable = false;
+            Require((string)Dispatch("ide.output.read", new { })["error"] == "ide_output_unavailable", "missing pane fails closed");
+            dte.ReadToolWindows = () => null;
+            Require((string)Dispatch("ide.diagnostics.read", new { })["error"] == "ide_error_list_unavailable", "missing ToolWindows fails closed");
+            dte.ReadToolWindows = () => {
+                current = new HostContext(host.SessionId, host.IdePid, host.IdeStartedUtc, host.SolutionFile, host.ProjectFile, "changed");
+                return errorList;
+            };
+            Require((string)Dispatch("ide.diagnostics.read", new { limit = 1 })["status"] == "conflict",
+                "changed context discards a completed snapshot");
+            current = host;
+            Require((string)Dispatch("diagnostics.read", new { })["status"] == "refused" &&
+                (string)Dispatch("output.read", new { targetOperationId = Guid.NewGuid() })["status"] == "refused",
+                "build-owned reads never fall back to the IDE snapshot");
+        }
+        dte.ReadToolWindows = null;
+        dte.Windows = null;
+    }
+
+    static Dictionary<string, object> Fields(object value) { return (Dictionary<string, object>)value; }
 
     static void Main()
     {
@@ -210,6 +348,7 @@ static class Checks
             Require(events.HandlerCount == 0, "authoritative adapter unsubscribes all events");
             int approvals = 0; var session = Guid.NewGuid(); var started = DateTime.UtcNow;
             var host = new HostContext(session, 123, started, sln, plc, "epoch");
+            CheckIdeSnapshots(dte, trusted, host, events);
             calls.Clear();
             using (var provider = EngineeringProviderFactory.CreateWithInteropTypes(dte, _ => false, () => host, _ => { approvals++; return false; }, new Inline(), null, _ => false, null, binding)) {
                 var captured = calls.Count;

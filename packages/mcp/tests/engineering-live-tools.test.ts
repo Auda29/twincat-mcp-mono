@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   createLiveEngineeringToolDefinitions,
   type LiveEngineeringContext,
+  type LiveEngineeringProfile,
 } from "../src/engineering-live-tools.js";
 
 const context: LiveEngineeringContext = {
@@ -31,24 +31,39 @@ function setup(respond?: (request: Record<string, unknown>) => unknown) {
       output: "build output", diagnostics: [{ File: "Main.TcPOU", Severity: "error", Message: "Example" }],
     });
   });
-  const tools = createLiveEngineeringToolDefinitions({ context, dispatch }, { enableDevelopmentSourceTools: true });
+  const tools = createLiveEngineeringToolDefinitions({ context, dispatch }, { profile: "editor" });
   return { dispatch, tool: (name: string) => tools.find((tool) => tool.name === name)! };
 }
 
 describe("explicit live engineering tools", () => {
-  it("defaults to the nine release tools while retaining explicit development definitions", () => {
-    const binding = { context, dispatch: vi.fn(async () => { throw new Error("not called"); }) };
-    const release = createLiveEngineeringToolDefinitions(binding);
-    expect(release.map((tool) => tool.name)).toEqual([
-      "tc_session_describe", "tc_project_association", "tc_build_project", "plc_build_project",
-      "tc_build_and_get_errors", "tc_error_list", "tc_output_read", "tc_operation_get", "tc_operation_cancel",
-    ]);
-    expect(createLiveEngineeringToolDefinitions(binding, { enableDevelopmentSourceTools: true })).toHaveLength(16);
-    expect(binding.dispatch).not.toHaveBeenCalled();
-  });
+  const analysis = ["tc_session_describe", "tc_project_association", "plc_source_targets", "plc_source_read",
+    "tc_ide_error_list", "tc_ide_output_read"];
+  const build = [...analysis, "plc_build_project", "tc_error_list", "tc_output_read", "tc_operation_get", "tc_operation_cancel"];
+  const catalogs: Record<LiveEngineeringProfile, string[]> = {
+    analysis, build,
+    editor: [...build, "plc_source_preview", "plc_source_apply", "plc_source_rollback", "plc_source_journal", "plc_source_create"],
+    debug: [...build, "plc_state", "plc_read", "plc_wait_until", "plc_watch", "plc_unwatch", "plc_list_watches",
+      "plc_list_symbols", "plc_describe_symbol", "target_info"],
+  };
+
+  it.each([["analysis", 6], ["build", 11], ["editor", 16], ["debug", 20]] as const)(
+    "registers the exact %s catalog with %i tools", (profile, count) => {
+      const dispatch = vi.fn(async () => { throw new Error("not called"); });
+      const binding = { context, dispatch };
+      const tools = createLiveEngineeringToolDefinitions(binding, { profile });
+      expect(tools).toHaveLength(count);
+      expect(tools.map((tool) => tool.name)).toEqual(catalogs[profile]);
+      for (const tool of tools.slice(0, analysis.length)) {
+        expect(tool.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+        expect(zodToJsonSchema(tool.inputSchema)).toMatchObject({ type: "object", additionalProperties: false });
+      }
+      if (profile === "build") expect(createLiveEngineeringToolDefinitions(binding).map(tool => tool.name)).toEqual(build);
+      expect(dispatch).not.toHaveBeenCalled();
+    },
+  );
   it("routes source preview and mutation through the bound manual lane", async () => {
     const { dispatch, tool } = setup((request) => ({ protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
-      status: "succeeded", provenance: { source: "liveBuffer", dirtyState: "dirty", buildOperationId: null }, result: { previewOperationId: request.operationId } }));
+      status: "succeeded", provenance: { source: "liveBuffer", dirtyState: "dirty" }, result: { previewOperationId: request.operationId } }));
     const objectId = "C:\\fixture\\Main.TcPOU|11111111-1111-1111-1111-111111111111|Main";
     const preview = await tool("plc_source_preview").execute({ objectId, section: "implementation", proposedText: "a := 2;" }) as Record<string, unknown>;
     expect(preview.status).toBe("succeeded");
@@ -161,26 +176,74 @@ describe("explicit live engineering tools", () => {
   });
 
   it.each([
-    [false, "c0b0214a180d42bb8fb5359aec0f87d5a4326c472a2deadca8b5096ec274987a"],
-    [true, "96a3e71a5e95707e8c20b993865ba67904ae8f38475ccf152185bd96d83e2fe6"],
-  ] as const)("retains the exact 0.5.8 non-Editor catalog prefix bytes (debug=%s)", (enableDebugTools, baseline) => {
-    const definitions = createLiveEngineeringToolDefinitions({ context, dispatch: async () => "" }, { enableDebugTools });
-    const tools = definitions.map(({ name, title, description, inputSchema, annotations }) => {
-      const { $schema, ...schema } = zodToJsonSchema(inputSchema, { $refStrategy: "none", target: "jsonSchema7" });
-      return { name, title, description, inputSchema: schema, annotations };
+    ["tc_ide_error_list", "ide.diagnostics.read", "ide_error_list_snapshot", { severity: "all", limit: 50 },
+      { items: [], totalObserved: 0, truncated: false, severityFilter: "all" }],
+    ["tc_ide_output_read", "ide.output.read", "ide_output_snapshot", {},
+      { text: "latest IDE output", truncated: true, available: true }],
+  ] as const)("routes %s as a bound IDE snapshot", async (name, operation, source, args, result) => {
+    const { dispatch, tool } = setup((request) => ({
+      protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
+      status: "succeeded", provenance: { source }, result,
+    }));
+    expect(await tool(name).execute({})).toMatchObject({ status: "succeeded", provenance: { source }, result });
+    expect(JSON.parse(dispatch.mock.calls[0]![0])).toMatchObject({
+      operation, arguments: args, expected: { projectFile: context.projectFile },
     });
-    const originalTools = tools.slice(0, enableDebugTools ? 11 : 9);
-    expect(createHash("sha256").update(JSON.stringify({ schemaVersion: 1, tools: originalTools }, null, 2) + "\n").digest("hex")).toBe(baseline);
-    expect(tools.slice(originalTools.length).map(tool => tool.name)).toEqual(enableDebugTools ? [
-      "plc_debug_wait_until", "plc_debug_watch", "plc_debug_unwatch", "plc_debug_list_watches",
-    ] : []);
-    expect(tools.map((tool) => tool.name)).not.toContain("plc_source_create");
+    expect(dispatch).toHaveBeenCalledOnce();
   });
+
+  it("validates IDE snapshot arguments before dispatch", async () => {
+    const { tool, dispatch } = setup();
+    for (const args of [{ severity: "fatal" }, { limit: 101 }, { limit: 0 }, { limit: 2.5 }, { targetOperationId }])
+      await expect(tool("tc_ide_error_list").execute(args)).rejects.toThrow();
+    await expect(tool("tc_ide_output_read").execute({ targetOperationId })).rejects.toThrow();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["tc_ide_error_list", { items: [], totalObserved: 0, truncated: false, severityFilter: "all" }],
+    ["tc_ide_output_read", { text: "", truncated: false, available: true }],
+  ] as const)("rejects build fields in %s", async (name, snapshot) => {
+    for (const badFields of [
+      (id: unknown) => ({ provenance: { buildOperationId: id } }),
+      (id: unknown) => ({ result: { ...snapshot, buildOperationId: id } }),
+      (id: unknown) => ({ buildOperationId: id }),
+      () => ({ result: { ...snapshot, outputTruncated: true } }),
+      () => ({ result: { ...snapshot, diagnosticsTruncated: false } }),
+      () => ({ output: null }),
+      () => ({ diagnostics: [] }),
+      () => { throw new Error("transport secret"); },
+    ]) {
+      for (const nullOwner of [false, true]) {
+        const { dispatch, tool } = setup(request => ({
+          protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
+          status: "succeeded", provenance: {}, result: snapshot, ...badFields(nullOwner ? null : request.operationId),
+        }));
+        const result = await tool(name).execute({});
+        expect(result).toMatchObject({ status: "unknown", error: "Host observation could not be verified." });
+        expect(result).not.toHaveProperty("provenance.buildOperationId");
+        expect(result).not.toHaveProperty("result");
+        expect(result).not.toHaveProperty("output");
+        expect(result).not.toHaveProperty("diagnostics");
+        expect(dispatch).toHaveBeenCalledOnce();
+      }
+    }
+  });
+
+  it.each([{ buildOperationId: null }, { provenance: { buildOperationId: null } }, { result: { buildOperationId: null } }])(
+    "rejects a build ownership field in discovery responses", async extra => {
+      const { tool } = setup(request => ({
+        protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
+        status: "succeeded", provenance: {}, ...extra,
+      }));
+      expect(await tool("tc_session_describe").execute({})).toMatchObject({ status: "unknown" });
+    },
+  );
 
   it("returns association evidence without treating it as a build result", async () => {
     const { dispatch, tool } = setup((request) => ({
       protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId,
-      status: "succeeded", provenance: { source: "unknown", dirtyState: "unknown", buildOperationId: null },
+      status: "succeeded", provenance: { source: "unknown", dirtyState: "unknown" },
       result: { solutionFile: context.solutionFile, plcProjectFile: context.projectFile,
         twinCatProjectFile: "C:\\fixture\\a.tsproj", associationCount: 1, owningTwinCatPlcChildCount: 2,
         mappingDigest: "a".repeat(64), observedAtUtc: "2026-11-12T09:00:00Z", observationConsistency: "selectedMappingRechecked",
@@ -198,7 +261,8 @@ describe("explicit live engineering tools", () => {
     await expect(tool("plc_build_project").execute({})).rejects.toThrow();
     expect(dispatch).not.toHaveBeenCalled();
   });
-  it.each(["tc_build_project", "plc_build_project", "tc_build_and_get_errors"])("submits %s exactly once without polling", async (name) => {
+  it("submits the consolidated build exactly once without polling", async () => {
+    const name = "plc_build_project";
     const { dispatch, tool } = setup();
     const response = await tool(name).execute(selectedBuild) as Record<string, unknown>;
     expect(response.status).toBe("accepted");
@@ -229,7 +293,7 @@ describe("explicit live engineering tools", () => {
   it("rejects identity overrides, legacy filters, and missing read owner before dispatch", async () => {
     const { dispatch, tool } = setup();
     for (const args of [{ project: "other" }, { target: "Release" }, { timeoutMs: 1000 }, { sessionId: context.sessionId }, { limit: 1 }, { approval: "token" }])
-      await expect(tool("tc_build_project").execute(args)).rejects.toThrow();
+      await expect(tool("plc_build_project").execute(args)).rejects.toThrow();
     for (const args of [{}, { targetOperationId, severity: "error" }, { targetOperationId, channel: "engineering" }, { targetOperationId, contains: "needle" }])
       await expect(tool("tc_error_list").execute(args)).rejects.toThrow();
     expect(dispatch).not.toHaveBeenCalled();
@@ -266,7 +330,7 @@ describe("explicit live engineering tools", () => {
 
   it("preserves explicit provider refusals", async () => {
     const { tool } = setup((request) => ({ protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId, status: "refused", provenance: { source: "unknown", buildOperationId: null }, error: "approval_denied" }));
-    expect(await tool("tc_build_project").execute(selectedBuild)).toMatchObject({ status: "refused", error: "approval_denied" });
+    expect(await tool("plc_build_project").execute(selectedBuild)).toMatchObject({ status: "refused", error: "approval_denied" });
   });
 
   it("does not return unowned evidence even for an unknown status", async () => {

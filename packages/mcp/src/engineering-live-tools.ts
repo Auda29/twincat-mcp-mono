@@ -30,6 +30,30 @@ export interface LiveEngineeringToolBinding {
 
 const startInput = z.object({}).strict();
 const buildInput = z.object({ configuration: z.enum(["Debug", "Release"]), platform: z.enum(["TwinCAT RT (x86)", "TwinCAT RT (x64)"]) }).strict();
+const diagnosticSeverity = z.enum(["error", "warning", "message"]);
+const severityFilter = z.enum(["all", ...diagnosticSeverity.options]);
+const ideDiagnosticsInput = z.object({
+  severity: severityFilter.default("all"),
+  limit: z.number().int().min(1).max(100).default(50),
+}).strict();
+const ideDiagnosticsResult = z.object({
+  items: z.array(z.object({
+    severity: diagnosticSeverity,
+    description: z.string().max(512).nullable(),
+    fileName: z.string().max(512).nullable(),
+    line: z.number().int(),
+    column: z.number().int(),
+    project: z.string().max(256).nullable(),
+  }).strict()).max(100),
+  totalObserved: z.number().int().min(0).max(101),
+  truncated: z.boolean(),
+  severityFilter,
+}).strict();
+const ideOutputResult = z.object({
+  text: z.string().refine((value) => Buffer.byteLength(value, "utf8") <= 65536),
+  truncated: z.boolean(),
+  available: z.literal(true),
+}).strict();
 const targetInput = z.object({ targetOperationId: uuid }).strict();
 const sourceInput = z.object({ objectId: z.string().min(1).max(1024), section: z.enum(["declaration", "implementation"]) }).strict();
 const sourceText = z.string().max(65536);
@@ -100,16 +124,17 @@ const responseSchema = z.object({
   diagnostics: z.array(z.unknown()).max(100).optional(),
 }).passthrough();
 
+export type LiveEngineeringProfile = "analysis" | "build" | "editor" | "debug";
+
 /** Explicit live mode. The default file backend and its tools remain unchanged. */
 export function createLiveEngineeringToolDefinitions(
   binding: LiveEngineeringToolBinding,
   options: {
-    readonly enableDevelopmentSourceTools?: boolean;
-    readonly enableDebugTools?: boolean;
+    readonly profile?: LiveEngineeringProfile;
     readonly debugShutdown?: AbortSignal | undefined;
   } = {},
 ): McpToolDefinition[] {
-  if (options.enableDevelopmentSourceTools && options.enableDebugTools) throw new Error("Conflicting host profile");
+  const { profile = "build" } = options;
   const context = Object.freeze(contextSchema.parse(binding.context));
   const dispatch = binding.dispatch;
   if (typeof dispatch !== "function") throw new Error("An authenticated host dispatch function is required.");
@@ -120,23 +145,36 @@ export function createLiveEngineeringToolDefinitions(
     const operationId = randomUUID();
     const target = typeof args.targetOperationId === "string" ? args.targetOperationId : operationId;
     const request = JSON.stringify({ protocolVersion: 1, sessionId, operationId, operation, expected, arguments: args });
+    const snapshotSchema = operation === "ide.diagnostics.read" ? ideDiagnosticsResult
+      : operation === "ide.output.read" ? ideOutputResult : undefined;
+    const sourceOperation = operation.startsWith("source.");
+    const discovery = snapshotSchema !== undefined || sourceOperation || operation === "session.describe"
+      || operation === "project.association" || operation === "debug.context";
     try {
       // Exactly one dispatch. In particular, an unknown submission is not retried.
       // Context checks also run during a wait and should fail closed promptly.
       const timeoutMs = operation === "debug.context" ? 3_000 : approval ? 125_000 : 30_000;
       const text = await dispatch(request, timeoutMs);
-      if (Buffer.byteLength(text, "utf8") > (operation.startsWith("source.") ? 1024 : 512) * 1024) throw new Error("Oversized response");
+      if (Buffer.byteLength(text, "utf8") > (sourceOperation || snapshotSchema ? 1024 : 512) * 1024) throw new Error("Oversized response");
       const response = responseSchema.parse(JSON.parse(text));
       if (response.sessionId !== sessionId || response.operationId !== operationId) throw new Error("Response binding mismatch");
       const result = response.result;
-      const resultBuildId = result !== null && typeof result === "object" && !Array.isArray(result)
-        ? (result as Record<string, unknown>).buildOperationId : undefined;
+      const resultObject = result !== null && typeof result === "object" && !Array.isArray(result)
+        ? result as Record<string, unknown> : undefined;
+      const resultBuildId = resultObject?.buildOperationId;
       const provenanceBuildId = response.provenance.buildOperationId;
       if ((resultBuildId != null && resultBuildId !== target) ||
           (provenanceBuildId != null && provenanceBuildId !== target)) throw new Error("Build ownership mismatch");
+      if (discovery && [response, response.provenance, resultObject].some(
+        (record) => record && Object.hasOwn(record, "buildOperationId"),
+      )) throw new Error("Unexpected build ownership in host observation");
+      if (snapshotSchema) {
+        if (["output", "diagnostics", "outputTruncated", "diagnosticsTruncated"].some(
+          (field) => Object.hasOwn(response, field) || Object.hasOwn(response.provenance, field),
+        )) throw new Error("Unexpected build fields in IDE snapshot");
+        if (response.status === "succeeded") snapshotSchema.parse(result);
+      }
       const hasEvidence = response.output != null || (response.diagnostics?.length ?? 0) > 0;
-      const discovery = operation === "session.describe" || operation === "project.association"
-        || operation === "debug.context" || operation.startsWith("source.");
       if (discovery && hasEvidence) throw new Error("Unexpected build evidence");
       if (!discovery && (hasEvidence || ["accepted", "running", "succeeded", "failed", "cancelled"].includes(response.status)) &&
           provenanceBuildId !== target) throw new Error("Missing build ownership");
@@ -145,25 +183,25 @@ export function createLiveEngineeringToolDefinitions(
       // Do not expose transport errors, which may contain connection credentials.
       return {
         protocolVersion: 1, sessionId, operationId, status: "unknown",
-        provenance: { context, observedAt: new Date().toISOString(), source: "unknown", dirtyState: "unknown", ...(operation.startsWith("source.") ? {} : { buildOperationId: target }) },
+        provenance: { context, observedAt: new Date().toISOString(), source: "unknown", dirtyState: "unknown", ...(!discovery ? { buildOperationId: target } : {}) },
         error: operation === "source.create"
           ? "Creation outcome could not be verified. Inspect source targets before taking further action. Do not retry the submission."
-          : operation.startsWith("source.")
+          : sourceOperation
           ? "Source outcome could not be verified. Retain the operation ID and query its journal if submitted; do not retry a mutation."
-          : operation === "session.describe" || operation === "project.association"
+          : discovery
           ? "Host observation could not be verified."
           : "Host outcome could not be verified. Query this build operation before taking further action; do not automatically retry submission.",
       };
     }
   };
 
-  const build = (name: string, title: string): McpToolDefinition => ({
-    name, title,
+  const build: McpToolDefinition = {
+    name: "plc_build_project", title: "PLC Live Build Project",
     description: "Submit a build of the exact host-bound PLC project after explicit native approval, using the configuration/platform returned by tc_session_describe. Nonempty or unverifiable build dependencies are refused. Query tc_operation_get and read build-owned diagnostics/output. Does not save or switch configuration.",
     inputSchema: buildInput,
     annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: false },
     execute: async (input: unknown) => { const selected = buildInput.parse(input); return invoke("build.start", { approvalExpiresUtc: new Date(Date.now() + 90_000).toISOString(), ...selected }, true); },
-  });
+  };
   const read = (name: string, title: string, operation: string, description: string, cancel = false): McpToolDefinition => ({
     name, title, description,
     inputSchema: targetInput,
@@ -173,7 +211,7 @@ export function createLiveEngineeringToolDefinitions(
     execute: async (input: unknown) => invoke(operation, targetInput.parse(input)),
   });
 
-  const source = (name: string, operation: string, schema: z.ZodType, description: string, mutation = false): McpToolDefinition => ({
+  const hostTool = (name: string, operation: string, schema: z.ZodType, description: string, mutation = false): McpToolDefinition => ({
     name, title: name, description, inputSchema: schema,
     annotations: mutation ? { destructiveHint: true, idempotentHint: false, openWorldHint: false } : { readOnlyHint: true, openWorldHint: false },
     execute: async (input: unknown) => {
@@ -182,7 +220,7 @@ export function createLiveEngineeringToolDefinitions(
     },
   });
 
-  const tools = [
+  const analysisTools = [
     { name: "tc_session_describe", title: "TwinCAT Live Session Capabilities",
       description: "Describe the bound live engineering session and provider capabilities without starting a build.",
       inputSchema: startInput, annotations: { readOnlyHint: true, openWorldHint: false },
@@ -191,25 +229,31 @@ export function createLiveEngineeringToolDefinitions(
       description: "Read the unique association between the bound PLC project and its owning TwinCAT project. This does not build or change the project.",
       inputSchema: startInput, annotations: { readOnlyHint: true, openWorldHint: false },
       execute: async (input: unknown) => { startInput.parse(input); return invoke("project.association", {}); } },
-    build("tc_build_project", "TwinCAT Live Build Project"),
-    build("plc_build_project", "PLC Live Build Project"),
-    build("tc_build_and_get_errors", "TwinCAT Live Build And Get Errors"),
+    hostTool("plc_source_targets", "source.targets", sourceTargetsInput, "Discover supported Structured Text targets across the bound PLC project. Omit moniker to list up to 512 targets, or pass a canonical physical filename to filter and prefer its open XML buffer."),
+    hostTool("plc_source_read", "source.read", sourceInput, "Read a section by target ID. Automation Interface text uses LF line endings. Open XML buffers and attached read-only TwinCAT text editors report their own live text."),
+    hostTool("tc_ide_error_list", "ide.diagnostics.read", ideDiagnosticsInput, "Read a bounded snapshot of the current IDE Error List, optionally filtered by severity. The entries can include diagnostics from multiple projects or earlier IDE activity."),
+    hostTool("tc_ide_output_read", "ide.output.read", startInput, "Read up to the last 64 KiB of text from the current IDE Build Output pane. Use tc_output_read with a build operation ID for captured build output."),
+  ];
+  if (profile === "analysis") return analysisTools;
+
+  const buildTools = [
+    ...analysisTools,
+    build,
     read("tc_error_list", "TwinCAT Live Build Diagnostics", "diagnostics.read", "Read bounded diagnostics belonging to the explicit build operation. Never reads unrelated IDE Error List entries or starts a build. Filters are unsupported."),
     read("tc_output_read", "TwinCAT Live Build Output", "output.read", "Read bounded output belonging to the explicit build operation, preserving provider provenance and truncation indicators. Filters are unsupported."),
     read("tc_operation_get", "TwinCAT Live Operation Status", "operation.get", "Query the explicit build operation without waiting for completion or submitting another build."),
     read("tc_operation_cancel", "TwinCAT Live Operation Cancel", "operation.cancel", "Request best-effort cancellation of the explicit build operation. An unknown outcome does not prove the IDE stopped; query the same operation to resolve it.", true),
-    source("plc_source_targets", "source.targets", sourceTargetsInput, "Discover supported Structured Text targets across the bound PLC project. Omit moniker to list up to 512 targets, or pass a canonical physical filename to filter and prefer its open XML buffer."),
-    source("plc_source_read", "source.read", sourceInput, "Read a section by target ID. Automation Interface text uses LF line endings. Open XML buffers and attached read-only TwinCAT text editors report their own live text."),
-    source("plc_source_preview", "source.preview", previewInput, "Prepare exact before and proposed ST source for native approval without changing any text. Automation Interface and open XML previews can authorize apply. Attached read-only editor results have no mutation preview ID."),
-    source("plc_source_apply", "source.apply", applyInput, "Apply a single-use preview after native approval and an exact baseline check. Automation Interface edits may persist to disk and refuse unverified unsaved editor changes. Open XML edits stay in the buffer. Do not retry unknown outcomes.", true),
-    source("plc_source_rollback", "source.rollback", rollbackInput, "Restore a journaled pre-image after native approval and an exact post-image check. Automation Interface rollback may persist to disk. Open XML rollback stays in the buffer.", true),
-    source("plc_source_journal", "source.journal", journalInput, "Read the retained session-memory journal, including unknown apply outcomes. Journals do not survive provider disposal or restart."),
-    source("plc_source_create", "source.create", createInput, "Create an ST PLC object in the bound project after native approval. TwinCAT writes the object file, or changes its owning POU file, while project changes remain pending in the IDE. Do not retry unknown outcomes.", true),
   ];
-  // Build-mode callers retain the nine-tool catalog. The authenticated Editor
-  // child can publish source definitions. The host still authorizes operations
-  // and validates the source adapter and native approval before a mutation.
-  const buildTools = tools.filter((tool) => !tool.name.startsWith("plc_source_"));
-  if (options.enableDebugTools) return [...buildTools, ...createDebugLiveTools(invoke, undefined, options.debugShutdown)];
-  return options.enableDevelopmentSourceTools === true ? tools : buildTools;
+  if (profile === "debug") return [...buildTools, ...createDebugLiveTools(invoke, undefined, options.debugShutdown)];
+  if (profile === "build") return buildTools;
+  if (profile !== "editor") throw new Error("Unknown Engineering host profile");
+
+  return [
+    ...buildTools,
+    hostTool("plc_source_preview", "source.preview", previewInput, "Prepare exact before and proposed ST source for native approval without changing any text. Automation Interface and open XML previews can authorize apply. Attached read-only editor results have no mutation preview ID."),
+    hostTool("plc_source_apply", "source.apply", applyInput, "Apply a single-use preview after native approval and an exact baseline check. Automation Interface edits may persist to disk and refuse unverified unsaved editor changes. Open XML edits stay in the buffer. Do not retry unknown outcomes.", true),
+    hostTool("plc_source_rollback", "source.rollback", rollbackInput, "Restore a journaled pre-image after native approval and an exact post-image check. Automation Interface rollback may persist to disk. Open XML rollback stays in the buffer.", true),
+    hostTool("plc_source_journal", "source.journal", journalInput, "Read the retained session-memory journal, including unknown apply outcomes. Journals do not survive provider disposal or restart."),
+    hostTool("plc_source_create", "source.create", createInput, "Create an ST PLC object in the bound project after native approval. TwinCAT writes the object file, or changes its owning POU file, while project changes remain pending in the IDE. Do not retry unknown outcomes.", true),
+  ];
 }

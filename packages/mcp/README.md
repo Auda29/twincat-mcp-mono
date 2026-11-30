@@ -148,6 +148,15 @@ lists report unavailable; `tc_error_context` can return bounded saved-file text.
 Editor state remains unknown. See [Engineering Backends](../../docs/engineering-backends.md)
 for the complete distinction from the bound child.
 
+- `plc_list_tasks` lists up to 200 saved task definitions for an optional
+  project, including cycle times, ordered program calls, and identifiable PLC
+  instance assignments.
+- `tc_list_io_links` lists saved I/O mappings with optional project, symbol,
+  device, and direction filters. It returns up to 100 matches by default and
+  accepts a limit from 1 to 200.
+- `io_list_topology`, `io_describe_device`, and `io_describe_terminal` follow
+  external TwinCAT I/O items within the configured project or solution.
+
 Connection:
 
 - `ads_connect`
@@ -221,55 +230,41 @@ subscriptions yet.
 
 ## Assistant-owned bound engineering child
 
-This separate, engineering-only child is started by Assistant with
-`--host-bootstrap-stdin`. The host supplies a frozen session/IDE/project binding
-and authenticates the local pipe. Capability material arrives only through the
-owned child's stdin, never command-line arguments, environment or saved config.
-There is no independent ROT attachment or model-selected IDE/project.
+Assistant starts a separate engineering child with one of four bootstrap flags.
+The host sends the session, IDE and project binding with authentication material
+through stdin and verifies requests over a local pipe.
 
-The published release's default catalog has exactly nine tools:
+| Profile | Bootstrap flag | Catalog asset | Tools |
+| --- | --- | --- | ---: |
+| Analysis | `--host-analysis-bootstrap-stdin` | `engineering-analysis-catalog.json` | 6 |
+| Build | `--host-bootstrap-stdin` | `engineering-catalog.json` | 11 |
+| Editor | `--host-editor-bootstrap-stdin` | `engineering-editor-catalog.json` | 16 |
+| Debug | `--host-debug-bootstrap-stdin` | `engineering-debug-catalog.json` | 20 |
 
-| Tool | Operation and input |
-| --- | --- |
-| `tc_session_describe` | Read current binding/capabilities; `{}` |
-| `tc_project_association` | Read the bound PLC-to-TwinCAT association; `{}` |
-| `tc_build_project` | Selective bound PLC build; `{configuration, platform}` |
-| `plc_build_project` | The same selective PLC build contract |
-| `tc_build_and_get_errors` | Submit the same nonblocking build; query its operation afterward |
-| `tc_error_list` | Build-owned diagnostics; `{targetOperationId}` |
-| `tc_output_read` | Build-owned output; `{targetOperationId}` |
-| `tc_operation_get` | Query the explicit build operation; `{targetOperationId}` |
-| `tc_operation_cancel` | Record best-effort cancellation; `{targetOperationId}` |
+Analysis provides `tc_session_describe`, `tc_project_association`,
+`plc_source_targets`, `plc_source_read`, `tc_ide_error_list` and
+`tc_ide_output_read`. Source availability depends on the bound host's source
+accessors. The IDE snapshots have their own provenance. The Error List accepts
+an optional severity and limit. Build Output returns the most recent text,
+up to 64 KiB.
 
-Use the exact configuration/platform returned by `tc_session_describe`; the
-provider rechecks them around explicit native approval and never switches them.
-All three build aliases address the exact `.plcproj`, never silently widen to
-the owning `.tsproj`. A submission returns an operation ID, not completed build
-acceptance. Unknown dirty state, ambiguous binding, unsafe project policy or
-nonempty/unverifiable dependencies refuse. Cancellation does not invoke global
-IDE cancellation or prove that a submitted build stopped.
+Build adds `plc_build_project`, `tc_error_list`, `tc_output_read`,
+`tc_operation_get` and `tc_operation_cancel`. Use the configuration and
+platform reported by `tc_session_describe`. The host verifies the exact PLC
+project and requires native approval before submission. Query the returned
+operation ID for status, diagnostics or output. Each build evidence read
+requires `targetOperationId`.
 
-Diagnostics/output belong to the explicit build ID. Navigation is a native-click
-operation with source-baseline leases and an exact current ErrorItem match;
-`diagnostics.navigate` is not a model tool. No unrelated Error List row is
-labelled fresh. The host eligibility gate is exact TcXaeShell/Shell15 x86,
-executable 15.0.0.0 and TwinCAT 3.1.4024.78; other versions/x64 hosts are not
-implicitly supported. Implementation and package checks do not establish live
-host acceptance.
+Editor adds `plc_source_preview`, `plc_source_apply`, `plc_source_rollback`,
+`plc_source_journal` and `plc_source_create` to Build. Source mutations require
+native approval and the corresponding host capabilities.
 
-The release host selects `CreateWithHostAccess` with a null text-buffer callback
-and no section accessor, denies `source.*` before dispatch and hides source UI.
-The provider advertises source capabilities unsupported and rejects all such
-operations. None of the six `plc_source_*` tools is registered. All fifteen
-development definitions, editor factories and implementation are retained via
-trusted in-code `enableDevelopmentSourceTools:true`, not CLI/bootstrap/model
-arguments. Even in development, normal-ST writes lack a safe transaction contract.
-This child has no ADS connection or runtime-write/activation/download/login/
-run/stop/force tools. Ordinary read-only saved-file attachment remains separate.
-
-The exact nine schemas are published as `engineering-catalog.json`, pinned by
-the release receipt. Review the [dependency advisories](../../docs/release-flow.md)
-before adopting the artifacts; the audit is not clean.
+Debug adds `plc_state`, `plc_read`, `plc_wait_until`, `plc_watch`,
+`plc_unwatch`, `plc_list_watches`, `plc_list_symbols`,
+`plc_describe_symbol` and `target_info` to Build. The native host grants
+read-only ADS access to the bound online target. Symbol listing filters to the
+grant scope before counting or paginating. The target information reflects the
+live PLC runtime. The release receipt pins each catalog.
 
 ## Safety Model
 

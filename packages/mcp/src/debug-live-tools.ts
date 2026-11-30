@@ -1,6 +1,6 @@
 import {
   AdsService, DEFAULT_NOTIFICATION_CYCLE_TIME_MS, normalizeTwinCatAdsConfig,
-  type PlcReadResult, type PlcWaitCondition, type PlcWatchSnapshot,
+  type PlcReadResult, type PlcStateResult, type PlcSymbolDescription, type PlcSymbolSummary, type PlcWaitCondition, type PlcWatchSnapshot,
 } from "twincat-mcp-core";
 import { z } from "zod";
 import type { McpToolDefinition } from "./index.js";
@@ -74,12 +74,18 @@ const watchInput = z.object({
   mode: z.enum(["on-change", "cyclic"]).optional(),
   ...timingFields,
 }).strict();
-const unwatchInput = z.object({ name: symbolName }).strict();
+const namedSymbolInput = z.object({ name: symbolName }).strict();
+const listSymbolsInput = z.object({
+  filter: z.string().max(128).optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  offset: z.number().int().min(0).max(10_000).default(0),
+}).strict();
 const emptyInput = z.object({}).strict();
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 
 export type DebugTarget = z.infer<typeof targetSchema>;
-type DebugReader = Pick<AdsService, "readSymbol" | "waitUntil" | "watchSymbol" | "unwatchSymbol" | "listWatches" | "disconnect">
+type DebugReader = Pick<AdsService, "readSymbol" | "waitUntil" | "watchSymbol" | "unwatchSymbol" | "listWatches" |
+  "listSymbols" | "describeSymbol" | "readState" | "disconnect">
   & Partial<Pick<AdsService, "hasActiveConnection">>;
 type OpenReader = (target: DebugTarget) => DebugReader;
 type InvokeHost = (operation: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -133,6 +139,42 @@ function notificationOptions({ cycleTimeMs, maxDelayMs }: { cycleTimeMs?: number
 
 function approved(target: DebugTarget, symbols: Iterable<string>): boolean {
   return target.symbolScope === "all" || [...symbols].every(name => target.symbols.includes(name));
+}
+
+function boundedText(value: string, maxLength: number): string {
+  return value.length <= maxLength ? value : value.slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, "");
+}
+
+function symbolSummary({ name, type, size, comment }: Pick<PlcSymbolSummary, "name" | "type" | "size" | "comment">) {
+  return { name: boundedText(name, 256), type: boundedText(type, 256), size, comment: boundedText(comment, 256) };
+}
+
+type DataTypeMember = NonNullable<PlcSymbolDescription["dataType"]>;
+type BoundedMember = ReturnType<typeof symbolSummary> & Pick<DataTypeMember, "offset" | "arrayDimension"> & {
+  subItems?: BoundedMember[];
+};
+
+function boundedDataType(dataType: DataTypeMember | undefined) {
+  let remaining = 100;
+  let subItemsTruncated = false;
+  function visit(member: DataTypeMember, depth: number): BoundedMember {
+    remaining--;
+    const result: BoundedMember = { ...symbolSummary(member), offset: member.offset, arrayDimension: member.arrayDimension };
+    if (member.subItemsTruncated) subItemsTruncated = true;
+    for (const child of member.subItems ?? []) {
+      if (depth === 4 || remaining === 0) {
+        subItemsTruncated = true;
+        break;
+      }
+      (result.subItems ??= []).push(visit(child, depth + 1));
+    }
+    return result;
+  }
+  return { dataType: dataType === undefined ? undefined : visit(dataType, 1), subItemsTruncated };
+}
+
+function runtimeState({ adsState, adsStateName, deviceState, isRun, isStop }: PlcStateResult["plcRuntimeStatus"]) {
+  return { adsState, adsStateName: boundedText(adsStateName, 128), deviceState, isRun, isStop };
 }
 
 async function disconnectReader(reader?: DebugReader) {
@@ -199,7 +241,8 @@ export function createDebugLiveTools(
       if (identity !== latestIdentity) contextRevision++;
       latestIdentity = identity;
     } else if (identity !== latestIdentity) {
-      // Fail this check without changing sessions verified by a newer check.
+      // Invalidate in-flight samples while preserving sessions verified by a newer check.
+      contextRevision++;
       return undefined;
     }
     if (activeWait && identity !== activeWait.identity) activeWait.controller.abort();
@@ -244,6 +287,21 @@ export function createDebugLiveTools(
       await disconnectReader(reader);
       reading = false;
     }
+  }
+
+  function observe(
+    symbols: Iterable<string>,
+    capture: (target: DebugTarget, reader: DebugReader) => Promise<Record<string, unknown>>,
+  ) {
+    return withReadAccess(symbols, async (target, reader, close) => {
+      const revision = contextRevision;
+      const result = await capture(target, reader);
+      const observedAtUtc = new Date().toISOString();
+      await close();
+      if (JSON.stringify(await onlineTarget()) !== JSON.stringify(target) || contextRevision !== revision)
+        return { status: "online_context_changed" };
+      return { status: "succeeded", source: "ads_live", observedAtUtc, ...result };
+    });
   }
 
   async function withWatchAccess(
@@ -326,7 +384,7 @@ export function createDebugLiveTools(
 
   return [
     {
-      name: "plc_debug_state", title: "Bound PLC Debug State", inputSchema: emptyInput, annotations: readOnly,
+      name: "plc_state", title: "Bound PLC Debug State", inputSchema: emptyInput, annotations: readOnly,
       description: "Check whether the native Assistant confirms an approved Debug grant and its symbol scope for its already logged-in PLC project.",
       async execute(input) {
         emptyInput.parse(input);
@@ -338,25 +396,28 @@ export function createDebugLiveTools(
       },
     },
     {
-      name: "plc_debug_read", title: "Read Approved Live PLC Values", inputSchema: readInput, annotations: readOnly,
+      name: "plc_read", title: "Read Approved Live PLC Values", inputSchema: readInput, annotations: readOnly,
       description: "Read up to eight symbols permitted by the native Assistant's Debug grant from the bound online PLC. Values are observed individually, with a timestamp for each sample.",
       async execute(input) {
         const { symbols } = readInput.parse(input);
         return withReadAccess(symbols, async (target, reader, close) => {
           const identity = JSON.stringify(target);
+          const revision = contextRevision;
           const values = [];
           for (const name of symbols) {
-            if (JSON.stringify(await onlineTarget()) !== identity) return { status: "online_context_changed" };
+            if (JSON.stringify(await onlineTarget()) !== identity || contextRevision !== revision)
+              return { status: "online_context_changed" };
             values.push(sample(name, await reader.readSymbol(name)));
           }
           await close();
-          if (JSON.stringify(await onlineTarget()) !== identity) return { status: "online_context_changed" };
+          if (JSON.stringify(await onlineTarget()) !== identity || contextRevision !== revision)
+            return { status: "online_context_changed" };
           return { status: "succeeded", source: "ads_live", values };
         });
       },
     },
     {
-      name: "plc_debug_wait_until", title: "Wait for Approved Live PLC Values", inputSchema: waitInput, annotations: readOnly,
+      name: "plc_wait_until", title: "Wait for Approved Live PLC Values", inputSchema: waitInput, annotations: readOnly,
       description: "Wait up to 120 seconds for a condition over approved live PLC symbols, optionally requiring a continuous match.",
       async execute(input) {
         const args = waitInput.parse(input);
@@ -403,7 +464,7 @@ export function createDebugLiveTools(
       },
     },
     {
-      name: "plc_debug_watch", title: "Watch an Approved Live PLC Symbol", inputSchema: watchInput, annotations: readOnly,
+      name: "plc_watch", title: "Watch an Approved Live PLC Symbol", inputSchema: watchInput, annotations: readOnly,
       description: "Register or reuse a read-only watch for an approved live PLC symbol. The Debug session supports up to eight watches.",
       async execute(input) {
         const { name, ...options } = watchInput.parse(input);
@@ -430,10 +491,10 @@ export function createDebugLiveTools(
       },
     },
     {
-      name: "plc_debug_unwatch", title: "Remove a Live PLC Watch", inputSchema: unwatchInput, annotations: readOnly,
+      name: "plc_unwatch", title: "Remove a Live PLC Watch", inputSchema: namedSymbolInput, annotations: readOnly,
       description: "Remove a live PLC watch from the Debug session.",
       async execute(input) {
-        const { name } = unwatchInput.parse(input);
+        const { name } = namedSymbolInput.parse(input);
         return withWatchAccess(target => {
           if (!approved(target, [name])) return { status: "symbol_not_approved" };
           const session = watchSession;
@@ -444,7 +505,7 @@ export function createDebugLiveTools(
       },
     },
     {
-      name: "plc_debug_list_watches", title: "List Live PLC Watches", inputSchema: emptyInput, annotations: readOnly,
+      name: "plc_list_watches", title: "List Live PLC Watches", inputSchema: emptyInput, annotations: readOnly,
       description: "List live PLC watches and their latest available observations for the approved Debug session.",
       async execute(input) {
         emptyInput.parse(input);
@@ -452,6 +513,58 @@ export function createDebugLiveTools(
           const watches = watchSession?.reader.listWatches().map(watchSnapshot) ?? [];
           return { status: "succeeded", source: "ads_live", watches, count: watches.length };
         }, true);
+      },
+    },
+    {
+      name: "plc_list_symbols", title: "List Approved Live PLC Symbols", inputSchema: listSymbolsInput, annotations: readOnly,
+      description: "List a page of symbol metadata from the bound online PLC within the approved Debug symbol scope.",
+      async execute(input) {
+        const { filter, limit, offset } = listSymbolsInput.parse(input);
+        return observe([], async (target, reader) => {
+          const symbols = await reader.listSymbols(filter);
+          const visible = target.symbolScope === "all" ? symbols : symbols.filter(({ name }) => target.symbols.includes(name));
+          return {
+            symbols: visible.slice(offset, offset + limit).map(symbolSummary),
+            total: visible.length, offset, limit, truncated: offset + limit < visible.length,
+            symbolScope: target.symbolScope ?? "allowlist",
+          };
+        });
+      },
+    },
+    {
+      name: "plc_describe_symbol", title: "Describe an Approved Live PLC Symbol", inputSchema: namedSymbolInput, annotations: readOnly,
+      description: "Describe an approved symbol and its bounded data type members from the bound online PLC.",
+      async execute(input) {
+        const { name } = namedSymbolInput.parse(input);
+        return observe([name], async (target, reader) => {
+          const symbol = await reader.describeSymbol(name, { maxDepth: 4, maxNodes: 100 });
+          if (symbol.name.toLowerCase() !== name.toLowerCase() || !approved(target, [symbol.name]))
+            throw new Error("Unexpected symbol description");
+          const { dataType, subItemsTruncated } = boundedDataType(symbol.dataType);
+          return { symbol: { ...symbolSummary(symbol), dataType, subItemsTruncated } };
+        });
+      },
+    },
+    {
+      name: "target_info", title: "Read the Bound PLC Runtime Target", inputSchema: emptyInput, annotations: readOnly,
+      description: "Read the approved ADS target address, device version and runtime state.",
+      async execute(input) {
+        emptyInput.parse(input);
+        return observe([], async (target, reader) => {
+          const { adsState, plcRuntimeStatus, tcSystemStatus, deviceInfo } = await reader.readState();
+          const { amsNetId, adsPort, loggedIn, symbolScope = "allowlist" } = target;
+          const { deviceName, majorVersion, minorVersion, versionBuild } = deviceInfo;
+          return {
+            target: { amsNetId, adsPort, loggedIn, symbolScope },
+            runtime: {
+              adsState,
+              plcRuntimeState: runtimeState(plcRuntimeStatus),
+              tcSystemState: runtimeState(tcSystemStatus),
+              deviceInfo: { name: boundedText(deviceName, 256), version: { majorVersion, minorVersion, versionBuild } },
+            },
+            ideConsistencyNote: "ADS reports the live PLC runtime. Unsaved IDE edits are outside this observation.",
+          };
+        });
       },
     },
   ];

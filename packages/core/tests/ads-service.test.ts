@@ -1039,6 +1039,35 @@ describe("AdsService", () => {
     });
   });
 
+  it("stops traversing data type members at the requested depth and node budgets", async () => {
+    const { AdsService } = await import("../src/ads-service.js");
+    const service = new AdsService({
+      connectionMode: "router",
+      targetAmsNetId: "192.168.1.120.1.1",
+      targetAdsPort: 851,
+      readOnly: true,
+      writeAllowlist: [],
+      contextSnapshotSymbols: [],
+      notificationCycleTimeMs: 250,
+      maxNotifications: 128,
+    });
+    const leaf = await service.client.getDataType("BOOL");
+    const skipped = vi.fn(() => leaf);
+    const wide = Array.from({ length: 160 }, () => leaf);
+    Object.defineProperty(wide, 99, { get: skipped });
+    const deep = [leaf];
+    Object.defineProperty(deep, 0, { get: skipped });
+    wide[0] = { ...leaf, subItems: [{ ...leaf, subItems: [{ ...leaf, subItems: deep }] }] };
+    vi.spyOn(service.client, "getDataType").mockResolvedValue({ ...leaf, subItems: wide });
+
+    const { dataType } = await service.describeSymbol("MAIN.value", { maxDepth: 4, maxNodes: 100 });
+
+    expect(dataType?.subItems).toHaveLength(97);
+    expect(dataType?.subItemsTruncated).toBe(true);
+    expect(dataType?.subItems?.[0]?.subItems?.[0]?.subItems?.[0]).toMatchObject({ subItemsTruncated: true });
+    expect(skipped).not.toHaveBeenCalled();
+  });
+
   it("lists and reads configured PLC symbol groups", async () => {
     const { AdsService } = await import("../src/ads-service.js");
 

@@ -20,6 +20,17 @@ const waitResult: PlcWaitUntilResult = {
   values: [{ name: condition.name, value: true, timestamp: observation.timestamp }],
 };
 
+const symbol = {
+  name: "MAIN.ready", type: "BOOL", size: 1, comment: "x".repeat(300),
+  flags: 1, indexGroup: 2, indexOffset: 3, raw: Buffer.from("internal"),
+};
+const runState = { adsState: 5, adsStateName: "Run", deviceState: 0, isRun: true, isStop: false };
+const runtimeState = {
+  adsState: "connected", plcRuntimeStatus: { ...runState, raw: Buffer.from("internal") }, tcSystemStatus: runState,
+  deviceInfo: { deviceName: "Fixture", majorVersion: 3, minorVersion: 1, versionBuild: 4024 },
+  connection: { secret: "internal" },
+};
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
@@ -39,6 +50,9 @@ function setup(invoke = vi.fn().mockResolvedValue(response()), cleanupTimeoutMs?
   const activeWatches = new Map<string, PlcWatchSnapshot>();
   const disconnect = vi.fn(async () => { activeWatches.clear(); });
   const readSymbol = vi.fn().mockResolvedValue(observation);
+  const listSymbols = vi.fn().mockResolvedValue([symbol]);
+  const describeSymbol = vi.fn().mockResolvedValue(symbol);
+  const readState = vi.fn().mockResolvedValue(runtimeState);
   const waitUntil = vi.fn<(input: PlcWaitUntilInput) => Promise<PlcWaitUntilResult>>().mockResolvedValue(waitResult);
   const watchSymbol = vi.fn(async (name: string, options?: WatchSymbolOptions) => {
     const watch = activeWatches.get(name) ?? {
@@ -54,15 +68,124 @@ function setup(invoke = vi.fn().mockResolvedValue(response()), cleanupTimeoutMs?
     return { ...watch, active: false };
   });
   const listWatches = vi.fn(() => [...activeWatches.values()]);
-  const open = vi.fn(() => ({ hasActiveConnection: true, readSymbol, waitUntil, watchSymbol, unwatchSymbol, listWatches, disconnect }));
+  const open = vi.fn(() => ({ hasActiveConnection: true, readSymbol, waitUntil, watchSymbol, unwatchSymbol, listWatches, listSymbols, describeSymbol, readState, disconnect }));
   const tools = createDebugLiveTools(invoke, open, shutdown.signal, cleanupTimeoutMs);
-  const tool = (name: string) => tools.find(tool => tool.name === "plc_debug_" + name)!;
+  const tool = (name: string) => tools.find(tool => tool.name === name)!;
   return {
-    read: tool("read"), state: tool("state"), wait: tool("wait_until"), watch: tool("watch"),
-    unwatch: tool("unwatch"), list: tool("list_watches"),
-    invoke, open, readSymbol, waitUntil, watchSymbol, unwatchSymbol, disconnect, activeWatches, shutdown,
+    read: tool("plc_read"), state: tool("plc_state"), wait: tool("plc_wait_until"), watch: tool("plc_watch"),
+    unwatch: tool("plc_unwatch"), list: tool("plc_list_watches"),
+    symbols: tool("plc_list_symbols"), describe: tool("plc_describe_symbol"), target: tool("target_info"),
+    invoke, open, readSymbol, waitUntil, watchSymbol, unwatchSymbol, listSymbols, describeSymbol, readState,
+    disconnect, activeWatches, shutdown,
   };
 }
+
+describe("bound Debug metadata", () => {
+  it.each([grant, { ...grant, symbolScope: "allowlist" }])("filters before paginating or counting in allowlist mode", async target => {
+    const { symbols, listSymbols, invoke, disconnect } = setup(vi.fn().mockResolvedValue(response(target)));
+    listSymbols.mockResolvedValue([{ ...symbol, name: "Hidden.secret" }, symbol, { ...symbol, name: "MAIN.cycle" },
+      { ...symbol, name: "main.ready" }]);
+    expect(await symbols.execute({ filter: "fixture", limit: 1, offset: 1 })).toEqual({
+      status: "succeeded", source: "ads_live", observedAtUtc: expect.any(String),
+      symbols: [{ name: "MAIN.cycle", type: "BOOL", size: 1, comment: "x".repeat(256) }],
+      total: 2, offset: 1, limit: 1, truncated: false, symbolScope: "allowlist",
+    });
+    expect(listSymbols).toHaveBeenCalledExactlyOnceWith("fixture");
+    expect(invoke.mock.calls).toEqual([["debug.context", {}], ["debug.context", {}]]);
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("uses canonical ADS symbol names for an exact-case grant", async () => {
+    const config = normalizeTwinCatAdsConfig({ targetAmsNetId: grant.amsNetId, targetAdsPort: grant.adsPort });
+    const service = new AdsService(config);
+    vi.spyOn(service, "connect").mockResolvedValue(service.client.connection);
+    vi.spyOn(service.client, "getSymbols").mockResolvedValue({
+      "main.ready": { ...symbol, name: " MAIN.ready " },
+      "main.private": { ...symbol, name: "MAIN.private" },
+    } as Awaited<ReturnType<typeof service.client.getSymbols>>);
+    vi.spyOn(service, "disconnect").mockResolvedValue(undefined);
+    const tools = createDebugLiveTools(vi.fn().mockResolvedValue(response()), () => service);
+    const list = tools.find(tool => tool.name === "plc_list_symbols")!;
+    expect(await list.execute({ filter: "MaIn" })).toMatchObject({
+      status: "succeeded", total: 1, symbols: [{ name: "MAIN.ready" }],
+    });
+  });
+
+  it("paginates all symbols with an all-symbol grant", async () => {
+    const { symbols, listSymbols } = setup(vi.fn().mockResolvedValue(response(allGrant)));
+    listSymbols.mockResolvedValue(Array.from({ length: 52 }, (_, index) => ({ ...symbol, name: `Global.value${index}` })));
+    expect(await symbols.execute({ offset: 1 })).toMatchObject({
+      status: "succeeded", symbols: Array.from({ length: 50 }, (_, index) => ({ name: `Global.value${index + 1}` })),
+      total: 52, offset: 1, limit: 50, truncated: true, symbolScope: "all",
+    });
+  });
+
+  it("bounds description depth and the total nodes, reporting omissions and stripping raw metadata", async () => {
+    const { describe, describeSymbol, disconnect } = setup();
+    const node = { ...symbol, offset: 0, arrayDimension: 0, attributes: [{ name: "internal" }] };
+    const deep = { ...node, subItems: [{ ...node, subItems: [{ ...node, subItems: [{ ...node, name: "tooDeep" }] }] }] };
+    describeSymbol.mockResolvedValue({ ...symbol, dataType: { ...node, subItems: [deep, ...Array(150).fill(node)] } });
+    const result = await describe.execute({ name: symbol.name }) as { symbol: { dataType: typeof node & { subItems: unknown[] } } };
+    expect(result).toMatchObject({ status: "succeeded", observedAtUtc: expect.any(String),
+      symbol: { name: symbol.name, comment: "x".repeat(256), subItemsTruncated: true } });
+    const json = JSON.stringify(result);
+    expect(json).not.toMatch(/indexGroup|indexOffset|attributes|raw|tooDeep/);
+    expect(result.symbol.dataType.subItems).toHaveLength(97);
+    expect(describeSymbol).toHaveBeenCalledExactlyOnceWith(symbol.name, { maxDepth: 4, maxNodes: 100 });
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the source truncation marker and refuses a symbol outside the grant", async () => {
+    const { describe, open, describeSymbol } = setup();
+    expect(await describe.execute({ name: "MAIN.secret" })).toEqual({ status: "symbol_not_approved" });
+    expect(open).not.toHaveBeenCalled();
+    describeSymbol.mockResolvedValue({ ...symbol, dataType: { ...symbol, subItemsTruncated: true } });
+    expect(await describe.execute({ name: symbol.name })).toMatchObject({ status: "succeeded", symbol: { subItemsTruncated: true } });
+    describeSymbol.mockResolvedValue({ ...symbol, name: "MAIN.cycle" });
+    expect(await describe.execute({ name: symbol.name })).toEqual({ status: "live_read_unavailable" });
+  });
+
+  it("returns only the address and selected runtime fields", async () => {
+    const { target, readState, disconnect } = setup();
+    expect(await target.execute({})).toEqual({
+      status: "succeeded", source: "ads_live", observedAtUtc: expect.any(String),
+      target: { amsNetId: grant.amsNetId, adsPort: grant.adsPort, loggedIn: true, symbolScope: "allowlist" },
+      runtime: { adsState: "connected", plcRuntimeState: runState, tcSystemState: runState,
+        deviceInfo: { name: "Fixture", version: { majorVersion: 3, minorVersion: 1, versionBuild: 4024 } } },
+      ideConsistencyNote: expect.stringContaining("Unsaved IDE edits"),
+    });
+    expect(readState).toHaveBeenCalledOnce();
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it.each([["symbols", {}], ["describe", { name: symbol.name }], ["target", {}]] as const)(
+    "discards %s data when the grant changes during ADS and disconnects", async (name, args) => {
+      const invoke = vi.fn().mockResolvedValueOnce(response()).mockResolvedValueOnce(response(allGrant));
+      const fixture = setup(invoke);
+      expect(await fixture[name].execute(args)).toEqual({ status: "online_context_changed" });
+      expect(fixture.disconnect).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("requires a verified login and cleans up after an ADS state failure", async () => {
+    const offline = setup(vi.fn().mockResolvedValue({ status: "refused" }));
+    expect(await offline.target.execute({})).toEqual({ status: "online_session_not_verified" });
+    expect(offline.open).not.toHaveBeenCalled();
+    const { target, readState, disconnect } = setup();
+    readState.mockRejectedValue(new Error("fixture failure"));
+    expect(await target.execute({})).toEqual({ status: "live_read_unavailable" });
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("validates metadata inputs before grant or ADS checks", async () => {
+    const { symbols, describe, target, invoke } = setup();
+    for (const args of [{ filter: "x".repeat(129) }, { limit: 101 }, { limit: 1.1 }, { offset: -1 }, { offset: 10001 }, { target: "other" }])
+      await expect(symbols.execute(args)).rejects.toThrow();
+    await expect(describe.execute({ name: symbol.name, target: "other" })).rejects.toThrow();
+    await expect(target.execute({ amsNetId: "1.2.3.4.5.6" })).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+});
 
 describe("bound Debug ADS reads", () => {
   it("reports legacy and explicit allowlists and the trusted all-symbol scope", async () => {
@@ -91,6 +214,49 @@ describe("bound Debug ADS reads", () => {
     expect(invoke).toHaveBeenCalledTimes(10);
     expect(disconnect).toHaveBeenCalledOnce();
   });
+
+  it("discards in-flight samples after an older state check observes a conflicting context", async () => {
+    const { read, state, invoke, readSymbol, disconnect } = setup();
+    const entered = deferred<void>();
+    const resume = deferred<typeof observation>();
+    readSymbol.mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+    const pending = read.execute({ symbols: ["MAIN.ready"] });
+    await entered.promise;
+
+    const older = deferred<unknown>();
+    const newer = deferred<unknown>();
+    invoke.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    const olderState = state.execute({});
+    const newerState = state.execute({});
+    newer.resolve(response());
+    expect(await newerState).toEqual({ status: "online", symbols: grant.symbols });
+    older.resolve({ status: "failed" });
+    expect(await olderState).toEqual({ status: "online_session_not_verified" });
+
+    resume.resolve(observation);
+    expect(await pending).toEqual({ status: "online_context_changed" });
+    expect(invoke).toHaveBeenCalledTimes(5);
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it.each([{ symbols: ["MAIN.ready"] }, { symbols: ["MAIN.ready", "MAIN.cycle"] }])(
+    "discards samples after a transient context failure observed by plc_state (%s)",
+    async ({ symbols }) => {
+      const { read, state, invoke, readSymbol, disconnect } = setup();
+      const entered = deferred<void>();
+      const resume = deferred<typeof observation>();
+      readSymbol.mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+      const pending = read.execute({ symbols });
+      await entered.promise;
+      invoke.mockRejectedValueOnce(new Error("transient context failure"));
+      expect(await state.execute({})).toEqual({ status: "online_session_not_verified" });
+      expect(await state.execute({})).toMatchObject({ status: "online" });
+      resume.resolve(observation);
+      expect(await pending).toEqual({ status: "online_context_changed" });
+      expect(readSymbol).toHaveBeenCalledExactlyOnceWith("MAIN.ready");
+      expect(disconnect).toHaveBeenCalledOnce();
+    },
+  );
 
   it("stops and discards earlier samples when scope changes between reads", async () => {
     const invoke = vi.fn().mockResolvedValueOnce(response(allGrant)).mockResolvedValueOnce(response(allGrant))

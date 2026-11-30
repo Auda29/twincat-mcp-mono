@@ -89,6 +89,12 @@ export interface PlcDataTypeMemberDescription {
   readonly arrayInfos: AdsDataType["arrayInfos"];
   readonly attributes: AdsDataType["attributes"];
   readonly subItems?: PlcDataTypeMemberDescription[];
+  readonly subItemsTruncated?: true;
+}
+
+export interface PlcSymbolDescriptionOptions {
+  readonly maxDepth?: number;
+  readonly maxNodes?: number;
 }
 
 export interface PlcSymbolDescription extends PlcSymbolSummary {
@@ -618,7 +624,7 @@ export interface TwinCatAdsService {
   connect(): Promise<AdsClientConnection>;
   disconnect(): Promise<void>;
   listSymbols(filter?: string): Promise<PlcSymbolSummary[]>;
-  describeSymbol(name: string): Promise<PlcSymbolDescription>;
+  describeSymbol(name: string, options?: PlcSymbolDescriptionOptions): Promise<PlcSymbolDescription>;
   readSymbol<T = unknown>(name: string): Promise<PlcReadResult<T>>;
   readMany(names: readonly string[]): Promise<PlcReadResult[]>;
   listGroups(): PlcSymbolGroupSummary[];
@@ -805,19 +811,11 @@ function toSymbolSummary(name: string, symbol: AdsSymbol): PlcSymbolSummary {
 
 function toDataTypeDescription(
   dataType: AdsDataType,
-  depth = 0,
+  budget: { maxDepth: number; remaining: number },
+  depth = 1,
 ): PlcDataTypeMemberDescription {
-  const description: {
-    name: string;
-    type: string;
-    size: number;
-    offset: number;
-    comment: string;
-    arrayDimension: number;
-    arrayInfos: AdsDataType["arrayInfos"];
-    attributes: AdsDataType["attributes"];
-    subItems?: PlcDataTypeMemberDescription[];
-  } = {
+  budget.remaining--;
+  const description: PlcDataTypeMemberDescription = {
     name: dataType.name,
     type: dataType.type,
     size: dataType.size,
@@ -828,19 +826,26 @@ function toDataTypeDescription(
     attributes: dataType.attributes,
   };
 
-  if (depth < 2 && dataType.subItems.length > 0) {
-    description.subItems = dataType.subItems.map((subItem) =>
-      toDataTypeDescription(subItem, depth + 1),
-    );
+  if (dataType.subItems.length === 0) return description;
+  if (depth >= budget.maxDepth || budget.remaining <= 0) return { ...description, subItemsTruncated: true };
+  const subItems: PlcDataTypeMemberDescription[] = [];
+  let truncated = false;
+  for (let index = 0; index < dataType.subItems.length; index++) {
+    if (budget.remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const member = toDataTypeDescription(dataType.subItems[index]!, budget, depth + 1);
+    subItems.push(member);
+    truncated ||= member.subItemsTruncated === true;
   }
-
-  return description;
+  return { ...description, subItems, ...(truncated ? { subItemsTruncated: true } : {}) };
 }
 
 function toSymbolDescription(
   name: string,
   symbol: AdsSymbol,
-  dataType?: AdsDataType,
+  dataType?: PlcDataTypeMemberDescription,
 ): PlcSymbolDescription {
   const description: {
     name: string;
@@ -891,7 +896,7 @@ function toSymbolDescription(
   }
 
   if (dataType !== undefined) {
-    description.dataType = toDataTypeDescription(dataType);
+    description.dataType = dataType;
   }
 
   return description;
@@ -1392,6 +1397,7 @@ export class AdsService {
     const normalizedFilter = filter?.trim().toLowerCase();
 
     return [...this.#symbolCache.entries()]
+      .map(([key, symbol]) => [symbol.name?.trim() || key, symbol] as const)
       .filter(([name, symbol]) => {
         if (!normalizedFilter) {
           return true;
@@ -1407,13 +1413,17 @@ export class AdsService {
       .sort((left, right) => left.name.localeCompare(right.name));
   }
 
-  async describeSymbol(name: string): Promise<PlcSymbolDescription> {
+  async describeSymbol(name: string, options: PlcSymbolDescriptionOptions = {}): Promise<PlcSymbolDescription> {
     await this.connect();
     const symbol = await this.getSymbol(name);
 
     try {
       const dataType = await this.#client.getDataType(symbol.type);
-      return toSymbolDescription(symbol.name, symbol, dataType);
+      const description = toDataTypeDescription(dataType, {
+        maxDepth: options.maxDepth ?? 3,
+        remaining: options.maxNodes ?? Infinity,
+      });
+      return toSymbolDescription(symbol.name, symbol, description);
     } catch {
       return toSymbolDescription(symbol.name, symbol);
     }

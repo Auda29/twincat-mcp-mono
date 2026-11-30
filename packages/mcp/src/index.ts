@@ -27,7 +27,7 @@ import {
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { bootstrapEngineeringHost } from "./engineering-bootstrap.js";
-import { createLiveEngineeringToolDefinitions } from "./engineering-live-tools.js";
+import { createLiveEngineeringToolDefinitions, type LiveEngineeringProfile } from "./engineering-live-tools.js";
 
 export const packageName = "twincat-mcp";
 
@@ -452,6 +452,13 @@ const ioListTopologyInputSchema = z
     project: z.string().trim().min(1).optional(),
   })
   .strict();
+const tcListIoLinksInputSchema = ioListTopologyInputSchema.extend({
+  symbol: z.string().max(256).trim().optional(),
+  device: z.string().max(256).trim().optional(),
+  direction: z.enum(["all", "input", "output"]).optional(),
+  limit: z.number().int().min(1).max(200).default(100),
+}).strict();
+const plcListTasksInputSchema = ioListTopologyInputSchema;
 const ioDescribeDeviceInputSchema = z
   .object({
     device: z.string().trim().min(1, "I/O device must not be empty."),
@@ -1194,6 +1201,15 @@ export function createMcpToolDefinitions(
         runtime.ioListTopology(input),
     },
     {
+      name: "tc_list_io_links",
+      title: "List Saved TwinCAT I/O Links",
+      description: "Read saved TwinCAT I/O mappings, with optional PLC symbol, device, and direction filters.",
+      inputSchema: tcListIoLinksInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      execute: async (input: z.infer<typeof tcListIoLinksInputSchema>) =>
+        runtime.tcListIoLinks(input),
+    },
+    {
       name: "io_describe_device",
       title: "I/O Describe Device",
       description:
@@ -1220,6 +1236,15 @@ export function createMcpToolDefinitions(
             ? { terminal: input.terminal }
             : { terminal: input.terminal, project: input.project },
         ),
+    },
+    {
+      name: "plc_list_tasks",
+      title: "List Saved PLC Tasks",
+      description: "Read saved task settings, ordered PLC program calls, and identifiable PLC instance assignments.",
+      inputSchema: plcListTasksInputSchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      execute: async (input: z.infer<typeof plcListTasksInputSchema>) =>
+        runtime.plcListTasks(input),
     },
     {
       name: "plc_list_pous",
@@ -1590,21 +1615,25 @@ export async function main(): Promise<void> {
   }
 
   const argv = process.argv.slice(2);
-  const buildHost = argv.includes("--host-bootstrap-stdin");
-  const editorHost = argv.includes("--host-editor-bootstrap-stdin");
-  const debugHost = argv.includes("--host-debug-bootstrap-stdin");
-  const useHost = buildHost || editorHost || debugHost;
-  if (useHost && argv.length !== 1) throw new Error("Invalid Engineering host mode");
+  const hostProfiles = new Map<string, LiveEngineeringProfile>([
+    ["--host-analysis-bootstrap-stdin", "analysis"],
+    ["--host-bootstrap-stdin", "build"],
+    ["--host-editor-bootstrap-stdin", "editor"],
+    ["--host-debug-bootstrap-stdin", "debug"],
+  ]);
+  const hostFlag = argv.find(arg => hostProfiles.has(arg));
+  const profile = hostFlag === undefined ? undefined : hostProfiles.get(hostFlag);
+  if (profile !== undefined && argv.length !== 1) throw new Error("Invalid Engineering host mode");
   let binding: Awaited<ReturnType<typeof bootstrapEngineeringHost>> | undefined;
-  if (useHost) {
+  if (profile !== undefined) {
     try { binding = await bootstrapEngineeringHost(process.stdin); }
     catch { throw new Error("Engineering host bootstrap failed"); }
   }
-  const debugShutdown = debugHost ? new AbortController() : undefined;
-  const liveTools = binding === undefined ? [] : createLiveEngineeringToolDefinitions({
+  const debugShutdown = profile === "debug" ? new AbortController() : undefined;
+  const liveTools = binding === undefined || profile === undefined ? [] : createLiveEngineeringToolDefinitions({
     context: { sessionId: binding.sessionId, ...binding.expected },
     dispatch: (request, timeoutMs) => binding!.client.dispatch(request, timeoutMs),
-  }, { enableDevelopmentSourceTools: editorHost, enableDebugTools: debugHost, debugShutdown: debugShutdown?.signal });
+  }, { profile, debugShutdown: debugShutdown?.signal });
   const server = binding === undefined
     ? createMcpServer(createRuntimeFromConfig(await loadConfigInput()))
     : createMcpServerFromTools(liveTools);

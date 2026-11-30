@@ -1,10 +1,10 @@
 param(
-    [string]$OutputDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/engineering-release-0.5.13')
+    [string]$OutputDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/engineering-release-0.6.0')
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$version = '0.5.13'
+$version = '0.6.0'
 $tag = "engineering-v$version"
 
 function Invoke-Checked([string]$Command, [string[]]$Arguments) {
@@ -72,6 +72,7 @@ try {
         Copy-Item $hostProject -Destination $nativeDestination
         $helper = Join-Path $snapshot 'scripts/engineering-release-catalog.mjs'
         $catalogPaths = [ordered]@{
+            analysis = 'engineering-analysis-catalog.json'
             build = 'engineering-catalog.json'
             editor = 'engineering-editor-catalog.json'
             debug = 'engineering-debug-catalog.json'
