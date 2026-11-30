@@ -18,6 +18,17 @@ import {
 } from "node:path";
 
 import { XMLParser } from "fast-xml-parser";
+import {
+  compareText,
+  SemanticIndexCache,
+  type CachedFile,
+  type ProjectBinding,
+  type SemanticIndex,
+  type SemanticProject,
+  type SkippedFile,
+} from "./st-semantics/index.js";
+
+export type * from "./st-semantics/index.js";
 
 import type {
   EngineeringBackendConfig,
@@ -1078,6 +1089,7 @@ function referencePath(
   projectFile: string,
   root: string,
   elementName: string,
+  includeMissing = false,
 ): string | undefined {
   const dir = dirname(sourceFile);
   const projectDir = dirname(projectFile);
@@ -1097,7 +1109,7 @@ function referencePath(
   if (extname(value).toLowerCase() === ".plcproj" && dir !== projectDir) {
     candidates.unshift(normalizeProjectPath(value, projectDir));
   }
-  return candidates.find(path => containedFile(path, root) !== undefined);
+  return candidates.find(path => containedFile(path, root) !== undefined) ?? (includeMissing ? candidates[0] : undefined);
 }
 
 function* projectFileReferences(
@@ -1105,11 +1117,12 @@ function* projectFileReferences(
   projectFile: string,
   root: string,
   predicate: (path: string) => boolean,
+  includeMissing = false,
 ): Generator<string> {
   function* visit(element: Record<string, unknown>, name: string): Generator<string> {
     for (const [key, value] of Object.entries(element)) {
       if (key.startsWith("@") && typeof value === "string" && predicate(value)) {
-        const path = referencePath(value, file.path, projectFile, root, name);
+        const path = referencePath(value, file.path, projectFile, root, name, includeMissing);
         if (path !== undefined) yield path;
       }
     }
@@ -1266,6 +1279,7 @@ function savedTask(
 
 interface TaskAssignment {
   readonly instance: EngineeringPlcTaskInstance;
+  readonly programName?: string | undefined;
   readonly taskName?: string | undefined;
   readonly priority?: number | undefined;
 }
@@ -1292,6 +1306,7 @@ function* taskAssignments(
         );
         yield {
           priority,
+          programName: xmlSetting(row, "PouName", "ProgramName") ?? xmlSetting(element, "PouName", "ProgramName"),
           taskName: xmlSetting(row, "TaskName", "Name") ??
             (matchingContexts.length === 1 ? xmlSetting(matchingContexts[0]!, "Name") : undefined),
           instance: {
@@ -2034,7 +2049,105 @@ function isEnabledConfiguredBackend(config: EngineeringConfig): boolean {
   );
 }
 
+function isSemanticSourceFile(path: string): boolean {
+  return isPlcObjectReference(path) || /\.tcitf$/i.test(path);
+}
+
+function isSemanticFileReference(path: string): boolean {
+  return isSemanticSourceFile(path) || isXmlReference(path) || /\.plcproj$/i.test(path);
+}
+
+function savedSemanticBindings(
+  files: readonly ProjectXmlFile[],
+  projectIds: readonly string[],
+  byPlcPath: ReadonlyMap<string, string>,
+  projectRoot: string,
+  root: string,
+): ProjectBinding[] {
+  const bindings: ProjectBinding[] = [];
+  const tasks: { key: string; name: string; oid: string | undefined; priority: number | undefined }[] = [];
+  const aliases = new Map<string, Set<string>>();
+  const addAlias = (name: string | undefined, path: string): void => {
+    if (!name) return;
+    const key = name.toLowerCase();
+    const paths = aliases.get(key) ?? new Set<string>();
+    paths.add(path);
+    aliases.set(key, paths);
+  };
+  const scoped = (path: string | undefined): readonly string[] => {
+    if (!path) return projectIds;
+    const id = byPlcPath.get(path);
+    return id ? [id] : [];
+  };
+  for (const path of byPlcPath.keys()) addAlias(projectName(path), path);
+
+  for (const file of files) {
+    let ordinal = 0;
+    function visit(element: Record<string, unknown>, name: string, plc?: string): void {
+      if (name === "Project") {
+        const reference = xmlSetting(element, "PrjFilePath", "PlcProjectFile");
+        if (reference?.toLowerCase().endsWith(".plcproj")) {
+          const path = referencePath(reference, file.path, projectRoot, root, name, true);
+          plc = (path && containedFile(path, root)) || path;
+          if (plc) {
+            addAlias(projectName(plc), plc);
+            addAlias(xmlSetting(element, "Name"), plc);
+          }
+        }
+      }
+      if (plc && name === "Instance") addAlias(xmlSetting(element, "Name"), plc);
+      if (name === "Task") {
+        const savedName = xmlSetting(element, "Name");
+        const oid = taskId(xmlSetting(element, "OTCID", "Oid", "ObjectId", "Id"));
+        const task = { name: savedName && savedName !== "__FILENAME__" ? savedName : projectName(file.path),
+          key: JSON.stringify([file.canonicalPath, ordinal++]), oid, priority: numericSetting(element, "Priority", "Prio") };
+        tasks.push(task);
+        for (const call of xmlDescendants(element)) {
+          if (call.name !== "PouCall") continue;
+          const spelling = xmlSetting(call.element, "Name");
+          if (spelling) bindings.push({ kind: "task_entry", spelling, task, projectIds: scoped(plc), sourceFile: file.canonicalPath });
+        }
+        return;
+      }
+      for (const [childName] of childElementEntries(element)) {
+        for (const child of xmlChildren(element, childName)) visit(child, childName, plc);
+      }
+    }
+    visit(file.xml, "");
+  }
+
+  for (const file of files) {
+    // Instance names alone identify PLC instances. Only saved program names
+    // establish task-entry edges through a System Manager assignment.
+    for (const assignment of taskAssignments(file, projectRoot, root)) {
+      if (!assignment.programName) continue;
+      const oid = taskId(assignment.instance.taskPouOid);
+      const named = assignment.taskName?.toLowerCase();
+      const byOid = oid === undefined ? [] : tasks.filter(task => task.oid === oid);
+      const candidates = byOid.length ? byOid : tasks.filter(task =>
+        (named !== undefined || assignment.priority !== undefined) &&
+        (named === undefined || task.name.toLowerCase() === named) &&
+        (assignment.priority === undefined || task.priority === assignment.priority));
+      const task = candidates.length === 1 ? candidates[0] : undefined;
+      bindings.push({ kind: "task_entry", spelling: assignment.programName, ...(task ? { task } : {}),
+        projectIds: task ? scoped(assignment.instance.plcProjectFile) : [], sourceFile: file.canonicalPath });
+    }
+    for (const link of ioLinks(file, {})) {
+      const spelling = link.plcVariable;
+      if (!spelling) continue;
+      const plcEndpoint = [link.varA, link.ownerA, link.varB, link.ownerB].find(endpoint => /^TIPC\^/i.test(endpoint ?? ""));
+      const segments = plcEndpoint?.split("^") ?? [];
+      const qualifier = segments[1];
+      const linkScopes = !qualifier || qualifier === spelling || /(?:^|\s)(?:Inputs|Outputs)$/i.test(qualifier)
+        ? projectIds : [...(aliases.get(qualifier.toLowerCase()) ?? [])].flatMap(path => scoped(path));
+      bindings.push({ kind: "io_mapping", spelling, projectIds: linkScopes, sourceFile: file.canonicalPath });
+    }
+  }
+  return bindings;
+}
+
 export class EngineeringService {
+  private readonly semanticCache = new SemanticIndexCache<Record<string, unknown>>(MAX_PROJECT_XML_FILES);
   private readonly projectRoots = new WeakMap<EngineeringProjectSummary, string>();
   private readonly owningSolutions = new WeakMap<EngineeringProjectSummary, Set<string>>();
 
@@ -2270,6 +2383,137 @@ export class EngineeringService {
           })),
       },
     };
+  }
+
+  plcSemanticIndex(input: { readonly project?: string } = {}): SemanticIndex {
+    const discovered = this.discoverProjects().sort((left, right) => compareText(left.path, right.path));
+    const matches = new Set(this.filterProjects(input.project, undefined, discovered));
+    const solutions = new Set(discovered.filter(project => matches.has(project) && project.type === "solution")
+      .map(project => containedFile(project.path, this.projectRoot(project))).filter(path => path !== undefined));
+    const selected = (project: EngineeringProjectSummary): boolean => matches.has(project) ||
+      [...(this.owningSolutions.get(project) ?? [])].some(path => solutions.has(path));
+    const plcProjects = discovered.filter(project => extname(project.path).toLowerCase() === ".plcproj");
+    const systems = discovered.filter(project => project.type === "sysManager");
+    const explicitPlcs = plcProjects.filter(selected);
+    const files = new Map<string, CachedFile<Record<string, unknown>>>();
+    const skipped = new Map<string, SkippedFile>();
+    const read = (path: string, root: string): CachedFile<Record<string, unknown>> | undefined => {
+      const canonicalPath = containedFile(path, root);
+      if (!canonicalPath) {
+        skipped.set(path, { sourceFile: path, reason: "read_error", detail: "Missing, unreadable or outside the project root" });
+        return undefined;
+      }
+      const prior = files.get(canonicalPath);
+      if (prior) return prior;
+      if (files.size >= MAX_PROJECT_XML_FILES) {
+        skipped.set(path, { sourceFile: path, reason: "file_budget" });
+        return undefined;
+      }
+      const file = this.semanticCache.read(canonicalPath, isSemanticSourceFile(path), xml => {
+        if (xml === "") return {};
+        const parsed: unknown = xmlParser.parse(xml);
+        if (!isRecord(parsed)) throw new Error("Expected an XML document");
+        return parsed;
+      });
+      files.set(canonicalPath, file);
+      return file;
+    };
+    const walk = (start: string, root: string, system: boolean): Map<string, string> => {
+      const visited = new Map<string, string>();
+      function visit(path: string): void {
+        const file = read(path, root);
+        if (!file || visited.has(file.canonicalPath)) return;
+        visited.set(file.canonicalPath, path);
+        if (!file.metadata || (system && /\.plcproj$/i.test(path))) return;
+        const include = system ? isSemanticFileReference : (reference: string): boolean =>
+          isSemanticSourceFile(reference) || /\.tctto$/i.test(reference);
+        const refs = projectFileReferences({ path, xml: file.metadata }, start, root, include, true);
+        for (const reference of refs) {
+          visit(reference);
+          if (skipped.get(reference)?.reason === "file_budget") break;
+        }
+      }
+      visit(start);
+      return visited;
+    };
+
+    const scopes = new Map<string, SemanticProject<Record<string, unknown>>>();
+    const scopeByPath = new Map<string, string>();
+    const included = new Set<string>();
+    const bindings: ProjectBinding[] = [];
+    const addPlc = (path: string, root: string): string | undefined => {
+      const canonical = containedFile(path, root);
+      if (!canonical) {
+        read(path, root);
+        return undefined;
+      }
+      const previous = scopeByPath.get(canonical);
+      if (previous) return previous;
+      const configured = plcProjects.find(project => containedFile(project.path, this.projectRoot(project)) === canonical);
+      const projectId = configured?.id ?? `configuredProjectFiles:${canonical.toLowerCase()}`;
+      const scoped = walk(path, root, false);
+      const projectFiles = [...scoped.keys()].sort(compareText).map(file => files.get(file)!);
+      scopeByPath.set(canonical, projectId);
+      scopes.set(projectId, { projectId, files: projectFiles });
+      for (const file of projectFiles) included.add(file.canonicalPath);
+      const metadata = projectFiles.flatMap(file => file.metadata && /\.(tctto|plcproj)$/i.test(file.canonicalPath)
+        ? [{ path: scoped.get(file.canonicalPath)!, canonicalPath: file.canonicalPath, xml: file.metadata }] : []);
+      bindings.push(...savedSemanticBindings(metadata, [projectId], scopeByPath, path, root));
+      return projectId;
+    };
+
+    for (const project of explicitPlcs) addPlc(project.path, this.projectRoot(project));
+    for (const project of systems) {
+      const isSelected = selected(project);
+      if (!isSelected && !explicitPlcs.length) continue;
+      const root = this.projectRoot(project);
+      const systemFiles = walk(project.path, root, true);
+      const linkedPlcs = new Map([...systemFiles].filter(([path]) => /\.plcproj$/i.test(path))
+        .map(([canonical, path]) => [canonical, { path, root }]));
+      if (!linkedPlcs.size) {
+        const systemSolutions = this.owningSolutions.get(project);
+        for (const plc of plcProjects) {
+          const sharedSolution = [...(this.owningSolutions.get(plc) ?? [])].some(path => systemSolutions?.has(path));
+          if (!sharedSolution && relative(dirname(plc.path), dirname(project.path)) !== "") continue;
+          const plcRoot = this.projectRoot(plc);
+          const canonical = containedFile(plc.path, plcRoot);
+          if (canonical) linkedPlcs.set(canonical, { path: plc.path, root: plcRoot });
+        }
+      }
+      const projectIds = [...linkedPlcs].flatMap(([canonical, plc]) => {
+        const projectId = isSelected ? addPlc(plc.path, plc.root) : scopeByPath.get(canonical);
+        return projectId ? [projectId] : [];
+      });
+      if (!isSelected && !projectIds.length) continue;
+      const bindingScope = linkedPlcs.size === projectIds.length ? projectIds : [];
+      const metadata: ProjectXmlFile[] = [];
+      for (const [canonicalPath, path] of systemFiles) {
+        if (!/\.(tsproj|xti|xml|xtp|tcio)$/i.test(path)) continue;
+        included.add(canonicalPath);
+        const xml = files.get(canonicalPath)?.metadata;
+        if (xml) metadata.push({ path, canonicalPath, xml });
+      }
+      bindings.push(...savedSemanticBindings(metadata, bindingScope, scopeByPath, project.path, root));
+    }
+
+    for (const project of discovered.filter(project => selected(project) && /\.(tctto|sln)$/i.test(project.path))) {
+      const file = read(project.path, this.projectRoot(project));
+      if (!file) continue;
+      const owned = included.has(file.canonicalPath);
+      included.add(file.canonicalPath);
+      if (!owned && /\.tctto$/i.test(project.path) && file.metadata) {
+        bindings.push(...savedSemanticBindings([{ path: project.path, canonicalPath: file.canonicalPath,
+          xml: file.metadata }], [...scopes.keys()], scopeByPath, project.path, this.projectRoot(project)));
+      }
+    }
+    for (const project of [...explicitPlcs, ...systems.filter(selected)]) {
+      for (const solution of this.owningSolutions.get(project) ?? []) {
+        const file = read(solution, dirname(solution));
+        if (file) included.add(file.canonicalPath);
+      }
+    }
+    return this.semanticCache.build([...scopes.values()], [...included].map(path => files.get(path)!),
+      [...new Map(bindings.map(binding => [JSON.stringify(binding), binding])).values()], [...skipped.values()]);
   }
 
   plcListTasks(input: EngineeringPlcListTasksInput = {}): EngineeringPlcListTasksResult {
