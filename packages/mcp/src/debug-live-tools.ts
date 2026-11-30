@@ -241,7 +241,8 @@ export function createDebugLiveTools(
       if (identity !== latestIdentity) contextRevision++;
       latestIdentity = identity;
     } else if (identity !== latestIdentity) {
-      // Fail this check without changing sessions verified by a newer check.
+      // Invalidate in-flight samples while preserving sessions verified by a newer check.
+      contextRevision++;
       return undefined;
     }
     if (activeWait && identity !== activeWait.identity) activeWait.controller.abort();

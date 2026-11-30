@@ -2,9 +2,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { EngineeringService } from "../src/index.js";
+
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync) };
+});
 
 describe("engineering project context", () => {
   it("reports unavailable read capabilities when engineering is disabled", () => {
@@ -289,6 +294,39 @@ describe("engineering project context", () => {
     }
   });
 
+  it("limits solution selection to projects referenced by the selected solution file", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-sibling-solutions-"));
+    try {
+      const a = join(root, "A.sln");
+      const b = join(root, "B.sln");
+      const projectLine = (name: string, path: string) =>
+        `Project("{00000000-0000-0000-0000-000000000000}") = "${name}", "${path}", "{11111111-1111-1111-1111-111111111111}"\nEndProject`;
+      for (const name of ["A", "B"]) {
+        writeFileSync(join(root, `${name}.sln`), [
+          projectLine(name === "B" ? "A" : "A System", `${name}.tsproj`), projectLine(`${name} PLC`, `${name}.plcproj`),
+          projectLine("Shared PLC", "Shared.plcproj"),
+        ].join("\n"));
+        writeFileSync(join(root, `${name}.tsproj`), `<TcSmProject><Tasks><Task Name="${name}SystemTask"/></Tasks>
+          <Mappings><Link VarA="TIPC^MAIN.${name}" VarB="TIID^Channel 1"/></Mappings></TcSmProject>`);
+        writeFileSync(join(root, `${name}.plcproj`), `<Project><Task Name="${name}PlcTask"/></Project>`);
+      }
+      writeFileSync(join(root, "Shared.plcproj"), '<Project><Task Name="SharedTask"/></Project>');
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: b }, { path: a }],
+      });
+
+      for (const project of [a, "A"]) {
+        expect(engineering.plcListTasks({ project }).tasks.map(task => task.name))
+          .toEqual(["ASystemTask", "APlcTask", "SharedTask"]);
+        expect(engineering.tcListIoLinks({ project })).toMatchObject({
+          total: 1, links: [{ plcVariable: "MAIN.A" }],
+        });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("reads task units, ordered program calls and uniquely identifiable PLC instance assignments", () => {
     const root = mkdtempSync(join(tmpdir(), "twincat-tasks-"));
     try {
@@ -373,6 +411,68 @@ describe("engineering project context", () => {
     }
   });
 
+  it("reports truncated calls and instances on a merged task and keeps listing other projects", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-task-details-limit-"));
+    try {
+      const project = join(root, "Machine.tsproj");
+      const other = join(root, "Other.tsproj");
+      const calls = Array.from({ length: 101 }, (_, i) => `<PouCall><Name>Program${i}</Name></PouCall>`).join("");
+      const instances = Array.from({ length: 101 }, (_, i) =>
+        `<Instance Name="Instance${i}"><TaskPouOids><TaskPouOid Name="PlcTask"/></TaskPouOids></Instance>`).join("");
+      writeFileSync(project, `<TcSmProject><Tasks><Task Name="PlcTask"/></Tasks>
+        <External File="PlcTask.TcTTO"/>${instances}</TcSmProject>`);
+      writeFileSync(join(root, "PlcTask.TcTTO"), `<TcPlcObject><Task Name="PlcTask">${calls}</Task></TcPlcObject>`);
+      writeFileSync(other, '<TcSmProject><Tasks><Task Name="OtherTask"/></Tasks></TcSmProject>');
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: project }, { path: other }],
+      });
+
+      const result = engineering.plcListTasks();
+      expect(result).toMatchObject({ truncated: true, tasks: [
+        { name: "PlcTask", pouCallsTruncated: true, instancesTruncated: true }, { name: "OtherTask" },
+      ] });
+      expect(result.tasks[0]?.pouCalls).toEqual(Array.from({ length: 100 }, (_, i) => "Program" + i));
+      expect(result.tasks[0]?.instances.map(instance => instance.name))
+        .toEqual(Array.from({ length: 100 }, (_, i) => "Instance" + i));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("caps saved project XML reads and reports when either listing omits referenced files", () => {
+    const root = mkdtempSync(join(tmpdir(), "twincat-project-xml-limit-"));
+    try {
+      const project = join(root, "Machine.tsproj");
+      const references = Array.from({ length: 512 }, (_, i) => `<External File="Part${i}.xti"/>`).join("");
+      writeFileSync(project, `<TcSmProject><Tasks><Task Name="Included"/></Tasks><Mappings>
+        <Link VarA="TIPC^MAIN.included" VarB="TIID^Channel 1"/></Mappings>${references}</TcSmProject>`);
+      for (let i = 0; i < 511; i++) writeFileSync(join(root, `Part${i}.xti`), "<TcSmItem/>");
+
+      const engineering = new EngineeringService({
+        enabled: true, backend: "configuredProjectFiles", projectFiles: [{ path: project }],
+      });
+      const reads = vi.mocked(readFileSync);
+      for (const list of [() => engineering.plcListTasks(), () => engineering.tcListIoLinks()]) {
+        reads.mockClear();
+        expect(list().truncated).toBe(false);
+        expect(reads).toHaveBeenCalledTimes(512);
+      }
+
+      writeFileSync(join(root, "Part511.xti"), '<TcSmItem><Task Name="Omitted"/><VarLinks>' +
+        '<Link VarA="TIPC^MAIN.omitted" VarB="TIID^Channel 2"/></VarLinks></TcSmItem>');
+      reads.mockClear();
+      expect(engineering.plcListTasks()).toMatchObject({ count: 1, truncated: true, tasks: [{ name: "Included" }] });
+      expect(reads).toHaveBeenCalledTimes(512);
+      reads.mockClear();
+      expect(engineering.tcListIoLinks()).toMatchObject({
+        total: 1, truncated: true, links: [{ plcVariable: "MAIN.included" }],
+      });
+      expect(reads).toHaveBeenCalledTimes(512);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("reads saved links in either orientation, filters before limiting, and leaves unclear directions unknown", () => {
     const root = mkdtempSync(join(tmpdir(), "twincat-io-mappings-"));
     try {
@@ -389,6 +489,8 @@ describe("engineering project context", () => {
       writeFileSync(external, `<TcSmItem><VarLinks>
         <VarLink OwnerA="TIID^Device 1 (EtherCAT)^Term 3 (EL2008)" OwnerB="TIPC^PLC^PLC Instance" VarA="Channel 1^Output" VarB="PlcTask Outputs^MAIN.run"/>
         <Link VarA="TIPC^PLC^PLC Instance^MAIN.unknown" VarB="TIID^Device 2^Channel 1"/>
+        <Link VarA="legacy.source" VarB="legacy.destination"/>
+        <Link VarA="unknown.symbol" VarB="TIID^Device 3^Channel 3"/>
         <Link VarA="missingPeer"/>
       </VarLinks></TcSmItem>`);
       const engineering = new EngineeringService({
@@ -396,7 +498,7 @@ describe("engineering project context", () => {
       });
 
       expect(engineering.tcListIoLinks()).toMatchObject({
-        total: 4, limit: 100, truncated: false,
+        total: 6, limit: 100, truncated: false,
         provenance: { source: "configuredProjectFile", editorState: "unknown" },
         links: [
           { ownerA: "PLC Instance", ownerB: io, varA: "PlcTask Inputs^MAIN.ready", varB: "Channel 1^Input",
@@ -404,12 +506,20 @@ describe("engineering project context", () => {
           { plcVariable: "MAIN.reset", direction: "input" },
           { plcVariable: "MAIN.run", direction: "output", sourceFile: external },
           { plcVariable: "MAIN.unknown", ioChannel: "TIID^Device 2^Channel 1", direction: "unknown" },
+          { varA: "legacy.source", varB: "legacy.destination", direction: "unknown" },
+          { varA: "unknown.symbol", ioChannel: "TIID^Device 3^Channel 3" },
         ],
       });
       expect(engineering.tcListIoLinks({ project: "Machine", device: "el1008", direction: "input", limit: 1 }))
         .toMatchObject({ total: 2, truncated: true, links: [{ plcVariable: "MAIN.ready" }] });
-      expect(engineering.tcListIoLinks({ symbol: "CHANNEL 1", device: "El2008", direction: "output" }))
-        .toMatchObject({ total: 1, links: [{ plcVariable: "MAIN.run" }] });
+      expect(engineering.tcListIoLinks({ symbol: "CHANNEL 1" })).toMatchObject({ total: 0, links: [] });
+      expect(engineering.tcListIoLinks({ device: "CHANNEL 1" })).toMatchObject({ total: 3 });
+      for (const symbol of ["MAIN.run", "PlcTask Outputs^MAIN.run"]) {
+        expect(engineering.tcListIoLinks({ symbol, device: "El2008", direction: "output" }))
+          .toMatchObject({ total: 1, links: [{ plcVariable: "MAIN.run" }] });
+      }
+      expect(engineering.tcListIoLinks({ symbol: "legacy.destination" })).toMatchObject({ total: 1 });
+      expect(engineering.tcListIoLinks({ symbol: "unknown.symbol" })).toMatchObject({ total: 0 });
       expect(engineering.tcListIoLinks({ project: "Other" })).toMatchObject({ total: 0, links: [] });
     } finally {
       rmSync(root, { recursive: true, force: true });

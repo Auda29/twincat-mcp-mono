@@ -215,6 +215,30 @@ describe("bound Debug ADS reads", () => {
     expect(disconnect).toHaveBeenCalledOnce();
   });
 
+  it("discards in-flight samples after an older state check observes a conflicting context", async () => {
+    const { read, state, invoke, readSymbol, disconnect } = setup();
+    const entered = deferred<void>();
+    const resume = deferred<typeof observation>();
+    readSymbol.mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+    const pending = read.execute({ symbols: ["MAIN.ready"] });
+    await entered.promise;
+
+    const older = deferred<unknown>();
+    const newer = deferred<unknown>();
+    invoke.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+    const olderState = state.execute({});
+    const newerState = state.execute({});
+    newer.resolve(response());
+    expect(await newerState).toEqual({ status: "online", symbols: grant.symbols });
+    older.resolve({ status: "failed" });
+    expect(await olderState).toEqual({ status: "online_session_not_verified" });
+
+    resume.resolve(observation);
+    expect(await pending).toEqual({ status: "online_context_changed" });
+    expect(invoke).toHaveBeenCalledTimes(5);
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
   it.each([{ symbols: ["MAIN.ready"] }, { symbols: ["MAIN.ready", "MAIN.cycle"] }])(
     "discards samples after a transient context failure observed by plc_state (%s)",
     async ({ symbols }) => {

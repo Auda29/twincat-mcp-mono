@@ -225,7 +225,9 @@ export interface EngineeringPlcTaskSummary {
   readonly contextId?: string | undefined;
   readonly comment?: string | undefined;
   readonly pouCalls: string[];
+  readonly pouCallsTruncated?: true;
   readonly instances: EngineeringPlcTaskInstance[];
+  readonly instancesTruncated?: true;
   readonly sourceFiles: string[];
   readonly project: EngineeringProjectSummary;
 }
@@ -648,6 +650,7 @@ const MAX_REFERENCED_PROJECT_FILES = 200;
 const DEFAULT_TREE_SEARCH_LIMIT = 50;
 const MAX_TREE_SEARCH_LIMIT = 250;
 const SAVED_PROJECT_PROVENANCE = { source: "configuredProjectFile", editorState: "unknown" } as const;
+const MAX_PROJECT_XML_FILES = 512;
 const MAX_TASKS = 200;
 const MAX_TASK_CALLS = 100;
 const MAX_TASK_INSTANCES = 100;
@@ -1097,6 +1100,26 @@ function referencePath(
   return candidates.find(path => containedFile(path, root) !== undefined);
 }
 
+function* projectFileReferences(
+  file: Pick<ProjectXmlFile, "path" | "xml">,
+  projectFile: string,
+  root: string,
+  predicate: (path: string) => boolean,
+): Generator<string> {
+  function* visit(element: Record<string, unknown>, name: string): Generator<string> {
+    for (const [key, value] of Object.entries(element)) {
+      if (key.startsWith("@") && typeof value === "string" && predicate(value)) {
+        const path = referencePath(value, file.path, projectFile, root, name);
+        if (path !== undefined) yield path;
+      }
+    }
+    for (const [name] of childElementEntries(element)) {
+      for (const child of xmlChildren(element, name)) yield* visit(child, name);
+    }
+  }
+  yield* visit(file.xml, "");
+}
+
 function collectFileReferences(
   file: Pick<ProjectXmlFile, "path" | "xml">,
   projectFile: string,
@@ -1105,45 +1128,56 @@ function collectFileReferences(
   limit = MAX_REFERENCED_PROJECT_FILES,
 ): Set<string> {
   const references = new Set<string>();
-  function visit(element: Record<string, unknown>, name: string): void {
-    for (const [key, value] of Object.entries(element)) {
-      if (references.size >= limit) return;
-      if (key.startsWith("@") && typeof value === "string" && predicate(value)) {
-        const path = referencePath(value, file.path, projectFile, root, name);
-        if (path !== undefined) references.add(path);
-      }
-    }
-    for (const [name, value] of childElementEntries(element)) {
-      if (references.size >= limit) break;
-      for (const child of asArray(value)) {
-        if (isRecord(child)) visit(child, name);
-      }
-    }
+  for (const reference of projectFileReferences(file, projectFile, root, predicate)) {
+    references.add(reference);
+    if (references.size >= limit) break;
   }
-  visit(file.xml, "");
   return references;
+}
+
+function parseProjectXml(path: string, canonicalPath: string): ProjectXmlFile | undefined {
+  const xml: unknown = xmlParser.parse(readFileSync(canonicalPath, "utf8"));
+  return isRecord(xml) ? { path, canonicalPath, xml } : undefined;
 }
 
 function readProjectXml(path: string, root: string, visited: Set<string>): ProjectXmlFile | undefined {
   const canonicalPath = containedFile(path, root);
   if (canonicalPath === undefined || visited.has(canonicalPath)) return undefined;
   visited.add(canonicalPath);
-  const xml: unknown = xmlParser.parse(readFileSync(canonicalPath, "utf8"));
-  return isRecord(xml) ? { path, canonicalPath, xml } : undefined;
+  return parseProjectXml(path, canonicalPath);
+}
+
+interface ProjectXmlBudget {
+  remaining: number;
+  truncated: boolean;
 }
 
 function* walkProjectXml(
   projectFile: string,
   root: string,
   predicate: (path: string) => boolean,
+  budget: ProjectXmlBudget,
+  onReference?: (source: ProjectXmlFile, path: string, canonicalPath: string) => void,
 ): Generator<ProjectXmlFile> {
   const visited = new Set<string>();
-  function* visit(path: string): Generator<ProjectXmlFile> {
-    const file = readProjectXml(path, root, visited);
+  function* visit(path: string, source?: ProjectXmlFile): Generator<ProjectXmlFile> {
+    const canonicalPath = containedFile(path, root);
+    if (canonicalPath === undefined) return;
+    if (source) onReference?.(source, path, canonicalPath);
+    if (visited.has(canonicalPath)) return;
+    if (budget.remaining === 0) {
+      budget.truncated = true;
+      return;
+    }
+    visited.add(canonicalPath);
+    budget.remaining--;
+    const file = parseProjectXml(path, canonicalPath);
     if (!file) return;
+
     yield file;
-    for (const reference of collectFileReferences(file, projectFile, root, predicate, Infinity)) {
-      yield* visit(reference);
+    for (const reference of projectFileReferences(file, projectFile, root, predicate)) {
+      yield* visit(reference, file);
+      if (budget.truncated) return;
     }
   }
   yield* visit(projectFile);
@@ -1178,7 +1212,7 @@ function booleanSetting(element: Record<string, unknown>, name: string): boolean
 }
 
 interface TaskDefinition {
-  readonly summary: EngineeringPlcTaskSummary;
+  readonly summary: EngineeringPlcTaskSummary & { instancesTruncated?: true };
   readonly plc: boolean;
   readonly plcProjectFile?: string | undefined;
   readonly oid?: string | undefined;
@@ -1201,11 +1235,16 @@ function savedTask(
   const cycleTimeUs = ns !== undefined ? ns / 1000 : ms !== undefined ? ms * 1000
     : cycle === undefined ? undefined : plc ? cycle : cycle / 10;
   const pouCalls: string[] = [];
+  let pouCallsTruncated = false;
   for (const { name, element: call } of xmlDescendants(element)) {
     if (name !== "PouCall") continue;
     const program = xmlSetting(call, "Name");
-    if (program !== undefined) pouCalls.push(program);
-    if (pouCalls.length === MAX_TASK_CALLS) break;
+    if (program === undefined) continue;
+    if (pouCalls.length === MAX_TASK_CALLS) {
+      pouCallsTruncated = true;
+      break;
+    }
+    pouCalls.push(program);
   }
   return { plc, plcProjectFile, oid: xmlSetting(element, "OTCID", "Oid", "ObjectId", "Id"), summary: {
     name,
@@ -1218,6 +1257,7 @@ function savedTask(
     contextId: xmlSetting(element, "ContextId", "Id"),
     comment: xmlSetting(element, "Comment"),
     pouCalls,
+    ...(pouCallsTruncated ? { pouCallsTruncated: true } : {}),
     instances: [],
     sourceFiles: [file.path],
     project,
@@ -1292,8 +1332,12 @@ function associateTaskInstances(definitions: TaskDefinition[], assignments: Iter
     const system = candidates.filter(candidate => !candidate.plc);
     const unique = system.length ? system : candidates;
     if (unique.length !== 1) continue;
-    const { instances, sourceFiles } = unique[0]!.summary;
-    if (instances.length >= MAX_TASK_INSTANCES) continue;
+    const summary = unique[0]!.summary;
+    const { instances, sourceFiles } = summary;
+    if (instances.length === MAX_TASK_INSTANCES) {
+      summary.instancesTruncated = true;
+      continue;
+    }
     instances.push(instance);
     if (!sourceFiles.includes(instance.sourceFile)) sourceFiles.push(instance.sourceFile);
   }
@@ -1321,19 +1365,23 @@ function mergeTaskDefinitions(definitions: TaskDefinition[]): EngineeringPlcTask
       matches.set(target, group);
     }
   }
-  const merged = system.map(task => {
+  const merged = system.map<EngineeringPlcTaskSummary>(task => {
     const group = matches.get(task);
     const saved = task.summary;
     if (group?.length !== 1) return saved;
     const plc = group[0]!;
     remaining.delete(plc);
     const fields = Object.fromEntries(Object.entries(saved).filter(([, value]) => value !== undefined));
+    const instances = [...saved.instances, ...plc.summary.instances];
+    const instancesTruncated = saved.instancesTruncated || plc.summary.instancesTruncated ||
+      instances.length > MAX_TASK_INSTANCES;
     return {
       ...plc.summary,
       ...fields,
       pouCalls: plc.summary.pouCalls.length ? plc.summary.pouCalls : saved.pouCalls,
       sourceFiles: [...new Set([...saved.sourceFiles, ...plc.summary.sourceFiles])],
-      instances: [...saved.instances, ...plc.summary.instances].slice(0, MAX_TASK_INSTANCES),
+      instances: instances.slice(0, MAX_TASK_INSTANCES),
+      ...(instancesTruncated ? { instancesTruncated: true } : {}),
     };
   });
   return [...merged, ...Array.from(remaining, task => task.summary)];
@@ -1347,6 +1395,7 @@ function ownerName(value: unknown): string | undefined {
 function ioLink(
   element: Record<string, unknown>,
   sourceFile: string,
+  symbol: string | undefined,
   ownerA?: string,
   ownerB?: string,
 ): EngineeringIoLink | undefined {
@@ -1369,17 +1418,23 @@ function ioLink(
   const io = ioSides.length === 1 ? ioSides[0] : undefined;
   const channel = io && (/^TIID\^/i.test(io.variable) || !io.owner || io.owner === io.variable
     ? io.variable : `${io.owner}^${io.variable}`);
+  const plcVariable = plc?.variable.split("^").at(-1);
+  const matchesSymbol = plcVariable === undefined && channel === undefined
+    ? matchesText(varA, symbol) || matchesText(varB, symbol)
+    : matchesText(plcVariable, symbol) || matchesText(plc?.variable, symbol);
+  if (!matchesSymbol) return undefined;
+
   const direction = plc?.taskIo?.toLowerCase();
   return {
     ownerA, ownerB, varA, varB,
-    plcVariable: plc?.variable.split("^").at(-1),
+    plcVariable,
     ioChannel: channel,
     direction: direction === "inputs" ? "input" : direction === "outputs" ? "output" : "unknown",
     sourceFile,
   };
 }
 
-function* ioLinks(file: ProjectXmlFile): Generator<EngineeringIoLink> {
+function* ioLinks(file: ProjectXmlFile, symbol?: string): Generator<EngineeringIoLink> {
   function* visit(
     element: Record<string, unknown>,
     name: string,
@@ -1391,7 +1446,7 @@ function* ioLinks(file: ProjectXmlFile): Generator<EngineeringIoLink> {
     if (name === "OwnerA") ownerA = ownerName(element);
     if (name === "OwnerB") ownerB = ownerName(element);
     if (active && (name === "Link" || name === "VarLink")) {
-      const link = ioLink(element, file.path, ownerA, ownerB);
+      const link = ioLink(element, file.path, symbol, ownerA, ownerB);
       if (link) yield link;
     }
     const localA = ownerName(element.OwnerA) ?? xmlSetting(element, "OwnerA");
@@ -1938,14 +1993,7 @@ function matchesText(value: string | undefined, query: string | undefined): bool
   return value?.toLowerCase().includes(query.trim().toLowerCase()) ?? false;
 }
 
-function parseSolutionReferences(solutionPath: string): SolutionProjectReference[] {
-  if (!existsSync(solutionPath)) {
-    return [];
-  }
-
-  const solutionDirectory = dirname(solutionPath);
-  const file = containedFile(solutionPath, solutionDirectory);
-  if (file === undefined) return [];
+function parseSolutionReferences(file: string, solutionDirectory: string): SolutionProjectReference[] {
   const content = readFileSync(file, "utf8");
   const references: SolutionProjectReference[] = [];
   const projectLinePattern =
@@ -1984,6 +2032,7 @@ function isEnabledConfiguredBackend(config: EngineeringConfig): boolean {
 
 export class EngineeringService {
   private readonly projectRoots = new WeakMap<EngineeringProjectSummary, string>();
+  private readonly owningSolutions = new WeakMap<EngineeringProjectSummary, Set<string>>();
 
   constructor(readonly config: EngineeringConfig) {}
 
@@ -2223,29 +2272,27 @@ export class EngineeringService {
     const projects = this.staticProjects(input.project, ["sysManager", "plc"]);
     const visited = new Set<string>();
     const tasks: EngineeringPlcTaskSummary[] = [];
+    const budget = { remaining: MAX_PROJECT_XML_FILES, truncated: false };
     let truncated = false;
     for (const project of projects) {
       const root = this.projectRoot(project);
       const canonicalProject = containedFile(project.path, root);
       if (canonicalProject === undefined || visited.has(canonicalProject)) continue;
 
-      const files = [...walkProjectXml(project.path, root, path => isXmlReference(path) || /\.plcproj$/i.test(path))];
       const plcOwners = new Map<string, Set<string>>();
-      for (const file of files) {
-        visited.add(file.canonicalPath);
-        if (!/\.plcproj$/i.test(file.path)) continue;
-        const owner = file.canonicalPath;
-        for (const taskPath of collectFileReferences(file, project.path, root, path => /\.tctto$/i.test(path))) {
-          const key = containedFile(taskPath, root);
-          if (key === undefined) continue;
-          const owners = plcOwners.get(key) ?? new Set<string>();
-          owners.add(owner);
-          plcOwners.set(key, owners);
-        }
-      }
+      const files = [...walkProjectXml(
+        project.path, root, path => isXmlReference(path) || /\.plcproj$/i.test(path), budget,
+        (source, path, canonicalPath) => {
+          if (!/\.plcproj$/i.test(source.path) || !/\.tctto$/i.test(path)) return;
+          const owners = plcOwners.get(canonicalPath) ?? new Set<string>();
+          owners.add(source.canonicalPath);
+          plcOwners.set(canonicalPath, owners);
+        },
+      )];
 
       const definitions: TaskDefinition[] = [];
       for (const file of files) {
+        visited.add(file.canonicalPath);
         const owners = plcOwners.get(file.canonicalPath);
         const owner = owners?.size === 1 ? owners.values().next().value : undefined;
         for (const { name, element } of xmlDescendants(file.xml)) {
@@ -2257,39 +2304,44 @@ export class EngineeringService {
       for (const file of files) {
         associateTaskInstances(definitions, taskAssignments(file, project.path, root));
       }
-      for (const task of mergeTaskDefinitions(definitions)) {
-        if (tasks.length === MAX_TASKS) {
-          truncated = true;
-          break;
-        }
-        tasks.push(task);
+      const merged = mergeTaskDefinitions(definitions);
+      const remaining = MAX_TASKS - tasks.length;
+      tasks.push(...merged.slice(0, remaining));
+      if (merged.length > remaining) {
+        truncated = true;
+        break;
       }
-      if (truncated) break;
+      if (budget.truncated) break;
     }
-    return { tasks, count: tasks.length, truncated, provenance: SAVED_PROJECT_PROVENANCE };
+    return {
+      tasks,
+      count: tasks.length,
+      truncated: truncated || budget.truncated || tasks.some(task => task.pouCallsTruncated || task.instancesTruncated),
+      provenance: SAVED_PROJECT_PROVENANCE,
+    };
   }
 
   tcListIoLinks(input: EngineeringTcListIoLinksInput = {}): EngineeringTcListIoLinksResult {
     const limit = Math.min(Math.max(input.limit ?? 100, 1), 200);
     const links: EngineeringIoLink[] = [];
     const visited = new Set<string>();
+    const budget = { remaining: MAX_PROJECT_XML_FILES, truncated: false };
     let total = 0;
     for (const project of this.staticProjects(input.project, ["sysManager"])) {
       const root = this.projectRoot(project);
-      for (const file of walkProjectXml(project.path, root, path => /\.xti$/i.test(path))) {
+      for (const file of walkProjectXml(project.path, root, path => /\.xti$/i.test(path), budget)) {
         if (visited.has(file.canonicalPath)) continue;
         visited.add(file.canonicalPath);
-        for (const link of ioLinks(file)) {
+        for (const link of ioLinks(file, input.symbol)) {
           if (input.direction && input.direction !== "all" && input.direction !== link.direction) continue;
-          if (!matchesText(link.plcVariable, input.symbol) && !matchesText(link.varA, input.symbol) &&
-              !matchesText(link.varB, input.symbol)) continue;
           if (!matchesText(link.ioChannel, input.device)) continue;
           total++;
           if (links.length < limit) links.push(link);
         }
       }
+      if (budget.truncated) break;
     }
-    return { links, total, limit, truncated: total > links.length, provenance: SAVED_PROJECT_PROVENANCE };
+    return { links, total, limit, truncated: budget.truncated || total > links.length, provenance: SAVED_PROJECT_PROVENANCE };
   }
 
   plcListPous(
@@ -2934,13 +2986,13 @@ export class EngineeringService {
       return [];
     }
 
-    const projects: EngineeringProjectSummary[] = [];
-    const seen = new Set<string>();
+    const projects = new Map<string, EngineeringProjectSummary>();
 
     const addProject = (
       file: EngineeringProjectFileConfig | SolutionProjectReference,
       source: EngineeringBackendSource,
       root?: string,
+      solutionFile?: string,
     ): void => {
       const path = normalizeProjectPath(file.path);
       const type =
@@ -2951,24 +3003,27 @@ export class EngineeringService {
         "name" in file && file.name !== undefined ? file.name : projectName(path);
       const id = `${source}:${path.toLowerCase()}`;
 
-      if (seen.has(id)) {
-        return;
+      let project = projects.get(id);
+      if (!project) {
+        project = {
+          id,
+          name,
+          path,
+          type,
+          exists: existsSync(path),
+          source,
+          workbenchId: WORKBENCH_ID,
+          resourceUri: tcFileUri(path),
+          folderUri: tcFolderUri(dirname(path)),
+        };
+        projects.set(id, project);
+        this.projectRoots.set(project, root ?? dirname(path));
       }
-
-      seen.add(id);
-      const project: EngineeringProjectSummary = {
-        id,
-        name,
-        path,
-        type,
-        exists: existsSync(path),
-        source,
-        workbenchId: WORKBENCH_ID,
-        resourceUri: tcFileUri(path),
-        folderUri: tcFolderUri(dirname(path)),
-      };
-      projects.push(project);
-      this.projectRoots.set(project, root ?? dirname(path));
+      if (solutionFile !== undefined) {
+        const owners = this.owningSolutions.get(project) ?? new Set<string>();
+        owners.add(solutionFile);
+        this.owningSolutions.set(project, owners);
+      }
     };
 
     for (const file of this.config.projectFiles) {
@@ -2976,30 +3031,39 @@ export class EngineeringService {
 
       const normalizedPath = normalizeProjectPath(file.path);
       if ((file.type ?? inferProjectType(normalizedPath)) === "solution") {
-        for (const reference of parseSolutionReferences(normalizedPath)) {
-          const root = dirname(normalizedPath);
+        const root = dirname(normalizedPath);
+        const solutionFile = containedFile(normalizedPath, root);
+        if (solutionFile === undefined) continue;
+        for (const reference of parseSolutionReferences(solutionFile, root)) {
           if (!existsSync(reference.path) || containedFile(reference.path, root)) {
-            addProject(reference, "solutionReference", root);
+            addProject(reference, "solutionReference", root, solutionFile);
           }
         }
       }
     }
 
-    return projects.sort((left, right) => left.name.localeCompare(right.name));
+    return [...projects.values()].sort((left, right) => left.name.localeCompare(right.name));
   }
 
   private staticProjects(
     selector: string | undefined,
     types: EngineeringProjectTypeConfig[],
   ): EngineeringProjectSummary[] {
-    const selections = this.filterProjects(selector);
-    const solutionRoots = new Set(selections.filter(project => project.type === "solution").map(project => dirname(project.path)));
-    const projects = solutionRoots.size && selector?.trim()
-      ? [...selections, ...this.discoverProjects().filter(project =>
-        project.source === "solutionReference" && solutionRoots.has(this.projectRoot(project)),
-      )]
-      : selections;
-    return projects.filter(project => types.includes(project.type))
+    const projects = this.discoverProjects();
+    const selections = this.filterProjects(selector, undefined, projects);
+    const solutions = selector?.trim() ? selections.filter(project => project.type === "solution") : [];
+    const selectedProjects = new Set(solutions.length ? [] : selections);
+    for (const solution of solutions) {
+      const root = dirname(solution.path);
+      const solutionFile = containedFile(solution.path, root);
+      if (solutionFile === undefined) continue;
+      for (const project of projects) {
+        if (!this.owningSolutions.get(project)?.has(solutionFile) || selectedProjects.has(project)) continue;
+        selectedProjects.add(project);
+        this.projectRoots.set(project, root);
+      }
+    }
+    return [...selectedProjects].filter(project => types.includes(project.type))
       .sort((left, right) => Number(left.type === "plc") - Number(right.type === "plc"));
   }
 
@@ -3026,9 +3090,10 @@ export class EngineeringService {
   private filterProjects(
     projectFilter: string | undefined,
     preferredType?: EngineeringProjectTypeConfig,
+    projects = this.discoverProjects(),
   ): EngineeringProjectSummary[] {
     const normalizedProject = projectFilter?.trim().toLowerCase();
-    return this.discoverProjects().filter((project) => {
+    return projects.filter((project) => {
       if (
         preferredType !== undefined &&
         project.type !== preferredType &&
