@@ -1395,7 +1395,7 @@ function ownerName(value: unknown): string | undefined {
 function ioLink(
   element: Record<string, unknown>,
   sourceFile: string,
-  symbol: string | undefined,
+  { symbol, device }: Pick<EngineeringTcListIoLinksInput, "symbol" | "device">,
   ownerA?: string,
   ownerB?: string,
 ): EngineeringIoLink | undefined {
@@ -1415,26 +1415,30 @@ function ioLink(
   const plcSides = sides.filter(side => side.plc);
   const plc = plcSides.length === 1 ? plcSides[0] : undefined;
   const ioSides = sides.filter(side => side.io);
-  const io = ioSides.length === 1 ? ioSides[0] : undefined;
-  const channel = io && (/^TIID\^/i.test(io.variable) || !io.owner || io.owner === io.variable
-    ? io.variable : `${io.owner}^${io.variable}`);
   const plcVariable = plc?.variable.split("^").at(-1);
-  const matchesSymbol = plcVariable === undefined && channel === undefined
+  const matchesSymbol = plcSides.length === 0 && ioSides.length === 0
     ? matchesText(varA, symbol) || matchesText(varB, symbol)
     : matchesText(plcVariable, symbol) || matchesText(plc?.variable, symbol);
   if (!matchesSymbol) return undefined;
+
+  const channels = ioSides.map(({ owner, variable }) =>
+    /^TIID\^/i.test(variable) || !owner || owner === variable ? variable : `${owner}^${variable}`);
+  if (!matchesText(undefined, device) && !channels.some(channel => matchesText(channel, device))) return undefined;
 
   const direction = plc?.taskIo?.toLowerCase();
   return {
     ownerA, ownerB, varA, varB,
     plcVariable,
-    ioChannel: channel,
+    ioChannel: channels.length === 1 ? channels[0] : undefined,
     direction: direction === "inputs" ? "input" : direction === "outputs" ? "output" : "unknown",
     sourceFile,
   };
 }
 
-function* ioLinks(file: ProjectXmlFile, symbol?: string): Generator<EngineeringIoLink> {
+function* ioLinks(
+  file: ProjectXmlFile,
+  filters: Pick<EngineeringTcListIoLinksInput, "symbol" | "device">,
+): Generator<EngineeringIoLink> {
   function* visit(
     element: Record<string, unknown>,
     name: string,
@@ -1446,7 +1450,7 @@ function* ioLinks(file: ProjectXmlFile, symbol?: string): Generator<EngineeringI
     if (name === "OwnerA") ownerA = ownerName(element);
     if (name === "OwnerB") ownerB = ownerName(element);
     if (active && (name === "Link" || name === "VarLink")) {
-      const link = ioLink(element, file.path, symbol, ownerA, ownerB);
+      const link = ioLink(element, file.path, filters, ownerA, ownerB);
       if (link) yield link;
     }
     const localA = ownerName(element.OwnerA) ?? xmlSetting(element, "OwnerA");
@@ -2332,9 +2336,8 @@ export class EngineeringService {
       for (const file of walkProjectXml(project.path, root, path => /\.xti$/i.test(path), budget)) {
         if (visited.has(file.canonicalPath)) continue;
         visited.add(file.canonicalPath);
-        for (const link of ioLinks(file, input.symbol)) {
+        for (const link of ioLinks(file, input)) {
           if (input.direction && input.direction !== "all" && input.direction !== link.direction) continue;
-          if (!matchesText(link.ioChannel, input.device)) continue;
           total++;
           if (links.length < limit) links.push(link);
         }

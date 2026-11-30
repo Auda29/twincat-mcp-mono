@@ -491,6 +491,7 @@ describe("engineering project context", () => {
         <Link VarA="TIPC^PLC^PLC Instance^MAIN.unknown" VarB="TIID^Device 2^Channel 1"/>
         <Link VarA="legacy.source" VarB="legacy.destination"/>
         <Link VarA="unknown.symbol" VarB="TIID^Device 3^Channel 3"/>
+        <Link VarA="TIID^Device A^Channel 1" VarB="TIID^Device B^Channel 2"/>
         <Link VarA="missingPeer"/>
       </VarLinks></TcSmItem>`);
       const engineering = new EngineeringService({
@@ -498,7 +499,7 @@ describe("engineering project context", () => {
       });
 
       expect(engineering.tcListIoLinks()).toMatchObject({
-        total: 6, limit: 100, truncated: false,
+        total: 7, limit: 100, truncated: false,
         provenance: { source: "configuredProjectFile", editorState: "unknown" },
         links: [
           { ownerA: "PLC Instance", ownerB: io, varA: "PlcTask Inputs^MAIN.ready", varB: "Channel 1^Input",
@@ -508,12 +509,18 @@ describe("engineering project context", () => {
           { plcVariable: "MAIN.unknown", ioChannel: "TIID^Device 2^Channel 1", direction: "unknown" },
           { varA: "legacy.source", varB: "legacy.destination", direction: "unknown" },
           { varA: "unknown.symbol", ioChannel: "TIID^Device 3^Channel 3" },
+          { varA: "TIID^Device A^Channel 1", varB: "TIID^Device B^Channel 2", direction: "unknown" },
         ],
       });
       expect(engineering.tcListIoLinks({ project: "Machine", device: "el1008", direction: "input", limit: 1 }))
         .toMatchObject({ total: 2, truncated: true, links: [{ plcVariable: "MAIN.ready" }] });
       expect(engineering.tcListIoLinks({ symbol: "CHANNEL 1" })).toMatchObject({ total: 0, links: [] });
-      expect(engineering.tcListIoLinks({ device: "CHANNEL 1" })).toMatchObject({ total: 3 });
+      expect(engineering.tcListIoLinks({ device: "CHANNEL 1" })).toMatchObject({ total: 4 });
+      for (const device of ["device a", "device b"]) {
+        expect(engineering.tcListIoLinks({ device })).toMatchObject({
+          total: 1, links: [{ varA: "TIID^Device A^Channel 1", varB: "TIID^Device B^Channel 2" }],
+        });
+      }
       for (const symbol of ["MAIN.run", "PlcTask Outputs^MAIN.run"]) {
         expect(engineering.tcListIoLinks({ symbol, device: "El2008", direction: "output" }))
           .toMatchObject({ total: 1, links: [{ plcVariable: "MAIN.run" }] });
