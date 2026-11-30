@@ -1,6 +1,6 @@
 # Release Flow
 
-## Beta 13 catalog verification
+## Engineering 0.6.0 catalog verification
 
 The release builder generates four catalogs and compares them to the tools
 served by the corresponding child processes over a synthetic host pipe.
@@ -12,7 +12,16 @@ served by the corresponding child processes over a synthetic host pipe.
 | Editor | `engineering-editor-catalog.json` | 16 |
 | Debug | `engineering-debug-catalog.json` | 20 |
 
-## Engineering 0.5.13 TwinCAT build preflight compatibility
+Build from the clean, merged commit with `scripts/Build-EngineeringRelease.ps1`.
+The builder hashes `git archive --format=tar <release-commit> native/Engineering.Host`
+for `receipt.module.sourceTreeSha256`. Reproduce that hash using the exact
+`sourceCommit` recorded in the receipt.
+
+Pin the schema 2 receipt and each downloaded asset from the
+[0.6.0 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.6.0).
+Record the assembled Core/MCP runtime audit in the release notes.
+
+## Historical Engineering 0.5.13 TwinCAT build preflight compatibility
 
 Engineering 0.5.13 accepts PLC projects with zero imports or one allowlisted
 import and detects duplicate import element names case-insensitively. On
@@ -20,11 +29,6 @@ TwinCAT 3.1.4024.78, if a nested PLC dependency owner's
 `BuildDependency.Project.UniqueName` returns COM `E_FAIL`, build preflight
 verifies the owner against the attested PLC project using `FullName` and the
 solution-relative project path.
-
-Build from the clean, merged commit with `scripts/Build-EngineeringRelease.ps1`.
-The builder hashes `git archive --format=tar <release-commit> native/Engineering.Host`
-for `receipt.module.sourceTreeSha256`. Reproduce that hash using the exact
-`sourceCommit` recorded in the receipt.
 
 | Profile | Catalog asset | Tools |
 | --- | --- | ---: |
@@ -34,7 +38,6 @@ for `receipt.module.sourceTreeSha256`. Reproduce that hash using the exact
 
 Pin the schema 2 receipt and each downloaded asset from the
 [0.5.13 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.5.13).
-Record the assembled Core/MCP runtime audit in the release notes.
 
 ## Historical Engineering 0.5.9 Automation Interface ST Editor
 
