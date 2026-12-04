@@ -204,6 +204,8 @@ describe("explicit live engineering tools", () => {
     { label: "wrong operation ID", status: "succeeded", modify: (r: Record<string, unknown>) => ({ ...r, batchOperationId: targetOperationId }) },
     { label: "wrong total", status: "succeeded", modify: (r: Record<string, unknown>) => ({ ...r, totalCount: 1 }) },
     { label: "zero journal ID", status: "succeeded", row: { journalOperationId: "00000000-0000-0000-0000-000000000000" } },
+    { label: "missing baseline digest", status: "succeeded", row: { baselineDigest: undefined } },
+    { label: "missing proposed digest", status: "succeeded", row: { proposedDigest: undefined } },
     { label: "wrong baseline digest", status: "succeeded", row: { baselineDigest: "d".repeat(64) } },
     { label: "wrong proposed digest", status: "succeeded", row: { proposedDigest: "d".repeat(64) } },
     { label: "wrong index", status: "succeeded", row: { index: 1 } },
@@ -253,9 +255,12 @@ describe("explicit live engineering tools", () => {
   it.each([
     { label: "valid receipt", valid: true },
     { label: "swapped previews", swap: true },
-    { label: "a disconnected baseline", baselineDigest: "a".repeat(64) },
-    { label: "a malformed proposed digest", proposedDigest: "invalid" },
-  ])("validates a chained XML batch with $label", async ({ valid, swap, baselineDigest, proposedDigest }) => {
+    { label: "a disconnected baseline", row: { baselineDigest: "a".repeat(64) } },
+    { label: "a malformed proposed digest", row: { proposedDigest: "invalid" } },
+    { label: "a missing baseline digest", row: { baselineDigest: undefined } },
+    { label: "a missing proposed digest", row: { proposedDigest: undefined } },
+    { label: "a duplicate journal ID", row: { journalOperationId: "6690f643-ec71-46eb-a455-5df3a935fccf" } },
+  ])("validates a chained XML batch with $label", async ({ valid, swap, row }) => {
     const approval = { baselineDigest: "a".repeat(64), projectRevision: "c".repeat(64) };
     const secondPreviewId = "2bfde713-60d4-404f-8ae4-fb238f10aa46";
     const operations = [
@@ -274,11 +279,12 @@ describe("explicit live engineering tools", () => {
           { index: 1, op: "edit", status: "succeeded", previewId: swap ? targetOperationId : secondPreviewId,
             journalOperationId: "ced0ba4b-b1b4-45eb-9748-a902fe983738", source: "liveBuffer",
             objectId: "C:\\fixture\\Main.TcPOU|eb32662b-bd4d-4822-a760-3698501cf9e1|Main",
-            baselineDigest: baselineDigest ?? "b".repeat(64), proposedDigest: proposedDigest ?? "e".repeat(64) },
+            baselineDigest: "b".repeat(64), proposedDigest: "e".repeat(64), ...row },
         ],
       },
     }));
     const response = await tool("plc_source_apply_batch").execute({ operations });
+    expect(dispatch).toHaveBeenCalledTimes(1);
     const sent = JSON.parse(dispatch.mock.calls[0]![0]);
     expect(response).toMatchObject({ status: valid ? "succeeded" : "unknown", operationId: sent.operationId });
     if (!valid) expect(response).not.toHaveProperty("result");

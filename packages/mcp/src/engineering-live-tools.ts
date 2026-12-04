@@ -139,6 +139,7 @@ const responseSchema = z.object({
 const batchReceiptRow = z.object({
   index: z.number().int(),
   status: z.enum(["succeeded", "conflict", "refused", "unsupported", "unknown", "skipped"]),
+  journalOperationId: uuid.nullish(),
 });
 const batchReceiptSchema = z.object({
   batchOperationId: z.string(),
@@ -149,7 +150,6 @@ const batchReceiptSchema = z.object({
     batchReceiptRow.extend({
       op: z.literal("edit"),
       previewId: z.string(),
-      journalOperationId: uuid.nullish(),
       baselineDigest: digest.optional(),
       proposedDigest: digest.optional(),
       source: z.string().optional(),
@@ -182,11 +182,17 @@ function validateBatchReceipt(
     throw new Error("Batch receipt binding or counts mismatch");
 
   const xmlPostImages = new Map<string, string>();
+  const seenJournalOperationIds = new Set<string>();
   for (const [index, row] of receipt.results.entries()) {
     const operation = submitted[index]!;
     const expectedStatus = index < applied ? "succeeded" : index === applied ? status : "skipped";
     if (row.index !== index || row.status !== expectedStatus || row.op !== operation.op)
       throw new Error("Batch receipt row mismatch");
+
+    if (row.journalOperationId != null) {
+      if (seenJournalOperationIds.has(row.journalOperationId)) throw new Error("Duplicate batch edit journal");
+      seenJournalOperationIds.add(row.journalOperationId);
+    }
 
     if (row.op === "create" && operation.op === "create") {
       if (row.targetPath !== operation.parentPath + "^" + operation.name || row.kind !== operation.kind)
@@ -195,15 +201,17 @@ function validateBatchReceipt(
       if (row.previewId !== operation.previewId) throw new Error("Batch edit preview mismatch");
       if (row.status !== "succeeded") continue;
       if (row.journalOperationId == null) throw new Error("Missing batch edit journal");
+      if (row.baselineDigest === undefined || row.proposedDigest === undefined)
+        throw new Error("Missing batch edit receipt digest");
 
       // XML object IDs start with the physical file. Later edits to that file
       // report whole-buffer hashes based on the preceding edit's post-image.
       const file = row.source === "liveBuffer" ? row.objectId?.split("|", 1)[0]?.toLowerCase() : undefined;
       const predecessor = file ? xmlPostImages.get(file) : undefined;
-      if ((row.baselineDigest !== undefined && row.baselineDigest !== (predecessor ?? operation.baselineDigest)) ||
-          (predecessor === undefined && row.proposedDigest !== undefined && row.proposedDigest !== operation.proposedDigest))
+      if (row.baselineDigest !== (predecessor ?? operation.baselineDigest) ||
+          (predecessor === undefined && row.proposedDigest !== operation.proposedDigest))
         throw new Error("Batch edit receipt digest mismatch");
-      if (file) xmlPostImages.set(file, row.proposedDigest ?? operation.proposedDigest);
+      if (file) xmlPostImages.set(file, row.proposedDigest);
     }
   }
 }
