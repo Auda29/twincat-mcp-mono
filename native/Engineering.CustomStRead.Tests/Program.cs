@@ -26,6 +26,14 @@ class Program {
   var read=call("source.read",new {objectId,section="declaration"});var readResult=(Dictionary<string,object>)read["result"];var provenance=(Dictionary<string,object>)read["provenance"];Check((string)read["status"]=="succeeded" && (string)readResult["text"]==doc.Value && (string)readResult["sourceMode"]=="customStReadOnly" && !(bool)readResult["truncated"] && (string)provenance["dirtyState"]=="dirty","provider live read text and provenance");
   var response=call("source.preview",new {objectId,section="declaration",proposedText="proposed live text"});var result=(Dictionary<string,object>)response["result"];Check((string)response["status"]=="succeeded" && (string)result["beforeText"]==doc.Value && (string)result["proposedText"]=="proposed live text" && !(bool)result["applySupported"] && !result.ContainsKey("previewOperationId") && !result.ContainsKey("baselineDigest") && !(bool)result["truncated"] && approvals==0 && doc.Value=="dirty live text","provider read-only preview contract");
   var apply=call("source.apply",new {previewId=(string)response["operationId"],approvalExpiresUtc=DateTime.UtcNow.AddMinutes(1).ToString("o"),baselineDigest=(string)result["documentDigest"],proposedDigest=(string)result["proposedDocumentDigest"],projectRevision=(string)result["projectRevision"]});Check((string)apply["status"]=="unsupported" && approvals==0 && doc.Value=="dirty live text","custom preview operation cannot authorize mutation");
+  var batch = call("source.applyBatch", new {
+      operations = new[] { new { op = "edit", previewId = (string)response["operationId"],
+          baselineDigest = (string)result["documentDigest"], proposedDigest = (string)result["proposedDocumentDigest"],
+          projectRevision = (string)result["projectRevision"] } },
+      approvalExpiresUtc = DateTime.UtcNow.AddMinutes(1).ToString("o")
+  });
+  Check((string)batch["status"] == "unsupported" && (string)batch["error"] == "custom_editor_atomic_transaction_unverified" &&
+      approvals == 0 && doc.Value == "dirty live text", "custom preview is refused before batch approval");
   foreach (int escaped in new[] { 8192, 60000 })
   {
       doc.Value = new string('\u0001', escaped) + new string('\u4e00', 65536 - escaped);

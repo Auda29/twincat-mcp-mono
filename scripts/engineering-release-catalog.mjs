@@ -11,7 +11,7 @@ if (action === "catalog") {
   const toolNames = new Map([
     ["analysis", analysis],
     ["build", build],
-    ["editor", [...build, "plc_source_preview", "plc_source_apply", "plc_source_rollback", "plc_source_journal", "plc_source_create"]],
+    ["editor", [...build, "plc_source_preview", "plc_source_apply", "plc_source_apply_batch", "plc_source_rollback", "plc_source_journal", "plc_source_create"]],
     ["debug", [...build, "plc_state", "plc_read", "plc_wait_until", "plc_watch", "plc_unwatch", "plc_list_watches",
       "plc_list_symbols", "plc_describe_symbol", "target_info"]],
   ]);

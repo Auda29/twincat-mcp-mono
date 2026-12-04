@@ -41,12 +41,12 @@ describe("explicit live engineering tools", () => {
   const build = [...analysis, "plc_build_project", "tc_error_list", "tc_output_read", "tc_operation_get", "tc_operation_cancel"];
   const catalogs: Record<LiveEngineeringProfile, string[]> = {
     analysis, build,
-    editor: [...build, "plc_source_preview", "plc_source_apply", "plc_source_rollback", "plc_source_journal", "plc_source_create"],
+    editor: [...build, "plc_source_preview", "plc_source_apply", "plc_source_apply_batch", "plc_source_rollback", "plc_source_journal", "plc_source_create"],
     debug: [...build, "plc_state", "plc_read", "plc_wait_until", "plc_watch", "plc_unwatch", "plc_list_watches",
       "plc_list_symbols", "plc_describe_symbol", "target_info"],
   };
 
-  it.each([["analysis", 6], ["build", 11], ["editor", 16], ["debug", 20]] as const)(
+  it.each([["analysis", 6], ["build", 11], ["editor", 17], ["debug", 20]] as const)(
     "registers the exact %s catalog with %i tools", (profile, count) => {
       const dispatch = vi.fn(async () => { throw new Error("not called"); });
       const binding = { context, dispatch };
@@ -156,6 +156,46 @@ describe("explicit live engineering tools", () => {
       { parentPath: "DUTs", name: "D", kind: "dut_struct", implementationText: "" },
     ]) await expect(create.execute(invalid)).rejects.toThrow();
     expect(dispatch).toHaveBeenCalledTimes(5);
+  });
+
+  it("validates and dispatches a staged change-set once through the Editor approval lane", async () => {
+    const { dispatch, tool } = setup(() => { throw new Error("transport failed after submission"); });
+    const batch = tool("plc_source_apply_batch");
+    const edit = { op: "edit", previewId: targetOperationId, baselineDigest: "a".repeat(64),
+      proposedDigest: "b".repeat(64), projectRevision: "c".repeat(64) };
+    const create = { op: "create", parentPath: "POUs^FB_Helper", name: "Start", kind: "method", access: "PRIVATE" };
+    expect(batch.annotations).toEqual({ destructiveHint: true, idempotentHint: false, openWorldHint: false });
+    expect(zodToJsonSchema(batch.inputSchema, { $refStrategy: "none" })).toMatchObject({
+      additionalProperties: false, properties: { operations: { minItems: 1, maxItems: 20,
+        items: { anyOf: [
+          { additionalProperties: false, properties: { op: { const: "edit" } } },
+          { additionalProperties: false, properties: { op: { const: "create" } } },
+        ] } } },
+    });
+    for (const input of [
+      { operations: [] }, { operations: Array.from({ length: 21 }, () => edit) },
+      { operations: [edit], approvalExpiresUtc: new Date().toISOString() },
+      { operations: [{ ...edit, proposedText: "unreviewed" }] },
+      { operations: [{ ...edit, previewId: "00000000-0000-0000-0000-000000000000" }] },
+      { operations: [{ ...edit, baselineDigest: "A".repeat(64) }] },
+      { operations: [{ ...create, kind: "property", createGet: true }] },
+      { operations: [{ ...create, createSet: false }] },
+      { operations: [{ ...create, name: "END_IF" }] },
+      { operations: [{ ...create, approvalExpiresUtc: new Date().toISOString() }] },
+      { operations: [{ ...create, parentPath: Array.from({ length: 32 }, () => "POUs").join("^") }] },
+      { operations: Array.from({ length: 20 }, () => ({ ...create, declarationText: "x".repeat(65536) })) },
+    ]) await expect(batch.execute(input)).rejects.toThrow();
+    expect(dispatch).not.toHaveBeenCalled();
+    const before = Date.now();
+    const operations = [edit, create];
+    await expect(batch.execute({ operations })).resolves.toMatchObject({ status: "unknown", error: expect.stringContaining("do not retry") });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const [request, timeout] = dispatch.mock.calls[0]!;
+    expect(timeout).toBe(125_000);
+    const parsed = JSON.parse(request);
+    expect(parsed).toMatchObject({ operation: "source.applyBatch", arguments: { operations }, expected: { projectFile: context.projectFile } });
+    expect(Date.parse(parsed.arguments.approvalExpiresUtc)).toBeGreaterThanOrEqual(before + 90_000);
+    expect(Date.parse(parsed.arguments.approvalExpiresUtc)).toBeLessThanOrEqual(Date.now() + 90_000);
   });
 
   it("supports 65536-unit source text and expanded before/after JSON while maintaining a response cap", async () => {

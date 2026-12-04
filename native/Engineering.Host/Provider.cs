@@ -114,7 +114,7 @@ namespace TwinCatMcp.Engineering.Host
         }
     }
 
-    internal sealed class EngineeringProvider : IEngineeringProvider
+    internal sealed partial class EngineeringProvider : IEngineeringProvider
     {
         private readonly Func<HostContext> currentContext;
         private readonly SynchronizationContext ideContext;
@@ -199,6 +199,7 @@ namespace TwinCatMcp.Engineering.Host
                 if (previousRequest.Item1 != fingerprint) return Failure(json, session, operation, "refused", "operation_id_reused");
                 return previousRequest.Item2;
             }
+            if (batchJournalIds.Contains(operation)) return Failure(json, session, operation, "refused", "operation_id_reused");
             if (requests.Count >= 128) return Failure(json, session, operation, "refused", "operation_limit");
             // Reserve before a callback can reenter the dispatcher. A lost or
             // interrupted result is unknown and must never repeat submission.
@@ -280,7 +281,7 @@ namespace TwinCatMcp.Engineering.Host
                 if (name == "session.ping")
                     return json.Serialize(new { protocolVersion = 1, sessionId = session.ToString("D"), operationId = operation.ToString("D"), status = "succeeded",
                         provenance = Provenance(null), result = new { contextValidated = true,
-                            capabilities = new { projectAssociation = "conditional", build = "unassessed", plcBuild = "unassessed", diagnostics = "unassessed", output = "unassessed", sourceRead = "unsupported", sourcePreview = "unsupported", sourceApply = "unsupported", sourceRollback = "unsupported" } } });
+                            capabilities = new { projectAssociation = "conditional", build = "unassessed", plcBuild = "unassessed", diagnostics = "unassessed", output = "unassessed", sourceRead = "unsupported", sourcePreview = "unsupported", sourceApply = "unsupported", sourceApplyBatch = "unsupported", sourceRollback = "unsupported" } } });
                 if (name == "session.describe")
                 {
                     BuildTarget assessed = null; string reason = null;
@@ -298,20 +299,22 @@ namespace TwinCatMcp.Engineering.Host
                             platform = assessed == null ? null : assessed.Platform, buildScope = "plcProject", targetProjectFile = current.ProjectFile, buildUnavailableReason = reason,
                             capabilities = new { projectAssociation = "conditional", build = assessed == null ? "unsupported" : "supported", plcBuild = assessed == null ? "unsupported" : "supported",
                                 diagnostics = assessed != null && assessed.OutputCaptureAvailable ? "supported" : "unsupported", output = assessed != null && assessed.OutputCaptureAvailable ? "supported" : "unsupported",
-                                sourceRead = read, sourcePreview = read, sourceApply = edit, sourceRollback = edit,
+                                sourceRead = read, sourcePreview = read, sourceApply = edit, sourceApplyBatch = edit, sourceRollback = edit,
                                 sourceCreate = automation ? "conditional" : "unsupported" },
                             sourceEditorKind = automation ? (getTextBuffer == null ? "automationInterface" : "automationInterfaceAndOpenXmlBuffer")
                                 : getSectionEditor != null ? "rawXmlAndAttachedCustomStReadOnly" : getTextBuffer == null ? null : "openTcPouXmlBuffer" } });
                 }
                 if (name == "source.targets" || name == "source.read" || name == "source.preview" || name == "source.apply" ||
-                    name == "source.rollback" || name == "source.journal" || name == "source.create")
+                    name == "source.rollback" || name == "source.journal" || name == "source.create" || name == "source.applyBatch")
                 {
                     if (args == null) return Failure(json, session, operation, "refused", "invalid_source_arguments");
                     InitializeSources(current);
                     SourceResult result;
                     bool attachedPreview = false, isPreview = name == "source.preview";
                     SourcePolicy previewPolicy = null;
-                    if (name == "source.create")
+                    if (name == "source.applyBatch")
+                        result = ApplySourceBatch(args, requestJson, expected, current, session, operation, json);
+                    else if (name == "source.create")
                     {
                         if (automationEditor == null) return Failure(json, session, operation, "unsupported", "automation_source_unavailable");
                         var creation = AutomationSourceCreation.Parse(args);

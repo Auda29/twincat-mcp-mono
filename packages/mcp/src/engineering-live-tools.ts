@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { win32 } from "node:path";
-import { z } from "zod";
+import { z, type RefinementCtx } from "zod";
 
 import type { McpToolDefinition } from "./index.js";
 import { createDebugLiveTools } from "./debug-live-tools.js";
@@ -85,7 +85,7 @@ VAR_GLOBAL VAR_INST VAR_IN_OUT VAR_INPUT VAR_OUTPUT VAR_STAT VAR_TEMP WHILE WITH
 __CATCH __DELETE __ENDTRY __FINALLY __ISVALIDREF __NEW __QUERYINTERFACE __QUERYPOINTER __TRY __UXINT __XINT __XWORD`.trim().split(/\s+/)]);
 const parentPath = z.string().min(1).max(512).regex(/^[^^\\/:\u0000-\u001f\u007f-\u009f|]+(?:\^[^^\\/:\u0000-\u001f\u007f-\u009f|]+)*$/)
   .refine((value) => value.split("^").every((part) => part === part.trim() && part !== "." && part !== ".."));
-const createInput = z.object({
+const createFields = z.object({
   parentPath: parentPath.describe("Relative path in the bound PLC tree, with ^ between segments."),
   name: iecIdentifier.refine((value) => !iecKeywords.has(value.toUpperCase()), "Use a non-reserved IEC identifier.")
     .describe("Non-reserved IEC identifier."),
@@ -98,7 +98,8 @@ const createInput = z.object({
   createSet: z.boolean().optional().describe("Create the property Set accessor."),
   declarationText: sourceText.optional().describe("Initial declaration. Omit for actions."),
   implementationText: sourceText.optional().describe("Initial implementation. Omit for properties, DUT structs and GVLs."),
-}).strict().superRefine((args, ctx) => {
+}).strict();
+const validateCreation = (args: z.infer<typeof createFields>, ctx: RefinementCtx) => {
   const issue = (field: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message });
   const memberWithType = args.kind === "method" || args.kind === "property";
   const requiresReturnType = args.kind === "fun" || args.kind === "property";
@@ -113,7 +114,18 @@ const createInput = z.object({
   if (args.kind === "action" && args.declarationText !== undefined) issue("declarationText", "Actions have no declaration section.");
   if (["dut_struct", "gvl", "property"].includes(args.kind) && args.implementationText !== undefined)
     issue("implementationText", "This kind has no implementation section.");
+  const targetPath = args.parentPath + "^" + args.name + (args.createGet || args.createSet ? "^Get" : "");
+  if (targetPath.length > 512 || targetPath.split("^").length > 32)
+    issue("parentPath", "The resulting tree path exceeds the length or depth limit.");
+};
+const createInput = createFields.superRefine(validateCreation);
+const batchItem = z.discriminatedUnion("op", [
+  applyInput.extend({ op: z.literal("edit") }),
+  createFields.extend({ op: z.literal("create") }),
+]).superRefine((args, ctx) => {
+  if (args.op === "create") validateCreation(args, ctx);
 });
+const applyBatchInput = z.object({ operations: z.array(batchItem).min(1).max(20) }).strict();
 const responseSchema = z.object({
   protocolVersion: z.literal(1),
   sessionId: uuid,
@@ -150,6 +162,8 @@ export function createLiveEngineeringToolDefinitions(
     const sourceOperation = operation.startsWith("source.");
     const discovery = snapshotSchema !== undefined || sourceOperation || operation === "session.describe"
       || operation === "project.association" || operation === "debug.context";
+    if (operation === "source.applyBatch" && Buffer.byteLength(request, "utf8") > 1024 * 1024)
+      throw new Error("The staged change-set exceeds the host request size limit.");
     try {
       // Exactly one dispatch. In particular, an unknown submission is not retried.
       // Context checks also run during a wait and should fail closed promptly.
@@ -186,6 +200,8 @@ export function createLiveEngineeringToolDefinitions(
         provenance: { context, observedAt: new Date().toISOString(), source: "unknown", dirtyState: "unknown", ...(!discovery ? { buildOperationId: target } : {}) },
         error: operation === "source.create"
           ? "Creation outcome could not be verified. Inspect source targets before taking further action. Do not retry the submission."
+          : operation === "source.applyBatch"
+          ? "Batch outcome could not be verified. Retain the batch operation ID, inspect live source before taking further action, and do not retry the submission."
           : sourceOperation
           ? "Source outcome could not be verified. Retain the operation ID and query its journal if submitted; do not retry a mutation."
           : discovery
@@ -252,6 +268,7 @@ export function createLiveEngineeringToolDefinitions(
     ...buildTools,
     hostTool("plc_source_preview", "source.preview", previewInput, "Prepare exact before and proposed ST source for native approval without changing any text. Automation Interface and open XML previews can authorize apply. Attached read-only editor results have no mutation preview ID."),
     hostTool("plc_source_apply", "source.apply", applyInput, "Apply a single-use preview after native approval and an exact baseline check. Automation Interface edits may persist to disk and refuse unverified unsaved editor changes. Open XML edits stay in the buffer. Do not retry unknown outcomes.", true),
+    hostTool("plc_source_apply_batch", "source.applyBatch", applyBatchInput, "Apply up to 20 staged ST previews and object creations in order after one native approval. Stops at the first failure and reports each submitted edit journal and skipped item. Inspect live source after an unknown outcome and do not retry the submission.", true),
     hostTool("plc_source_rollback", "source.rollback", rollbackInput, "Restore a journaled pre-image after native approval and an exact post-image check. Automation Interface rollback may persist to disk. Open XML rollback stays in the buffer.", true),
     hostTool("plc_source_journal", "source.journal", journalInput, "Read the retained session-memory journal, including unknown apply outcomes. Journals do not survive provider disposal or restart."),
     hostTool("plc_source_create", "source.create", createInput, "Create an ST PLC object in the bound project after native approval. TwinCAT writes the object file, or changes its owning POU file, while project changes remain pending in the IDE. Do not retry unknown outcomes.", true),

@@ -72,7 +72,7 @@ describe("engineering child host handshake", () => {
       for (const [arg, count, catalog] of [
         ["--host-analysis-bootstrap-stdin", 6, "engineering-analysis-catalog.json"],
         ["--host-bootstrap-stdin", 11, "engineering-catalog.json"],
-        ["--host-editor-bootstrap-stdin", 16, "engineering-editor-catalog.json"],
+        ["--host-editor-bootstrap-stdin", 17, "engineering-editor-catalog.json"],
         ["--host-debug-bootstrap-stdin", 20, "engineering-debug-catalog.json"],
       ] as const) {
         const child = spawn(process.execPath, [entry, arg], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
@@ -104,12 +104,12 @@ describe("engineering child host handshake", () => {
           const analysisNames = ["tc_session_describe", "tc_project_association", "plc_source_targets",
             "plc_source_read", "tc_ide_error_list", "tc_ide_output_read"];
           const buildNames = ["plc_build_project", "tc_error_list", "tc_output_read", "tc_operation_get", "tc_operation_cancel"];
-          const editorNames = ["plc_source_preview", "plc_source_apply", "plc_source_rollback", "plc_source_journal", "plc_source_create"];
+          const editorNames = ["plc_source_preview", "plc_source_apply", "plc_source_apply_batch", "plc_source_rollback", "plc_source_journal", "plc_source_create"];
           const debugNames = ["plc_state", "plc_read", "plc_wait_until", "plc_watch", "plc_unwatch", "plc_list_watches",
             "plc_list_symbols", "plc_describe_symbol", "target_info"];
           expect(tools).toHaveLength(count);
           expect(names).toEqual([...analysisNames, ...(count === 6 ? [] : buildNames),
-            ...(count === 16 ? editorNames : []), ...(count === 20 ? debugNames : [])]);
+            ...(count === 17 ? editorNames : []), ...(count === 20 ? debugNames : [])]);
           const call = async (name: string, args: Record<string, unknown>) => {
             child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }) + "\n");
             return (await next()).result;

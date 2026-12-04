@@ -30,7 +30,7 @@ namespace TwinCatMcp.Engineering.Host
         internal string Text;
         internal string BufferText;
         internal string ProjectRevision;
-        internal string DirtyState;
+        internal string DirtyState, PhysicalFile;
         internal object BufferIdentity;
         internal Func<string, string> BuildReplacement;
         internal bool IsExistingStructuredTextObject;
@@ -172,7 +172,7 @@ namespace TwinCatMcp.Engineering.Host
                     var preview = new SourcePreview { ObjectId = objectId, Section = section, PreviewId = previewOperationId,
                         Before = snapshot.Text, After = proposedText, BeforeBuffer = snapshot.BufferText, AfterBuffer = proposedBuffer,
                         ProjectRevision = snapshot.ProjectRevision, BufferIdentity = snapshot.BufferIdentity, StateDigest = snapshot.StateDigest,
-                        ImageChars = imageChars, Published = !deferPublication };
+                        PhysicalFile = snapshot.PhysicalFile, ImageChars = imageChars, Published = !deferPublication };
                     var result = new SourceResult("succeeded", result: WithSource(new Dictionary<string, object> {
                         { "previewOperationId", previewOperationId }, { "objectId", objectId }, { "section", section },
                         { "baselineDigest", Digest(preview.BeforeBuffer) }, { "proposedDigest", Digest(preview.AfterBuffer) },
@@ -268,7 +268,7 @@ namespace TwinCatMcp.Engineering.Host
                     var reverse = new SourcePreview { ObjectId = forward.ObjectId, Section = forward.Section,
                         PreviewId = forward.PreviewId, JournalId = applyOperationId, Before = forward.After, After = forward.Before,
                         BeforeBuffer = forward.AfterBuffer, AfterBuffer = forward.BeforeBuffer, ProjectRevision = forward.ProjectRevision,
-                        BufferIdentity = forward.BufferIdentity, StateDigest = journal.PostStateDigest };
+                        BufferIdentity = forward.BufferIdentity, StateDigest = journal.PostStateDigest, PhysicalFile = forward.PhysicalFile };
                     return Mutate(operationId, "source.rollback", reverse,
                         () => {
                             if (journal.RollbackSubmitted) return false;
@@ -279,6 +279,103 @@ namespace TwinCatMcp.Engineering.Host
             }
         }
 
+        internal SourceResult StageBatchEdit(string previewId, string baselineDigest, string proposedDigest, string projectRevision,
+            out SourcePreview preview, out string dirtyState)
+        {
+            lock (gate)
+            {
+                dirtyState = null;
+                if (!previews.TryGetValue(previewId, out preview) || !preview.Published) return Refused("preview_not_found");
+                if (preview.Consumed) return Refused("preview_already_submitted");
+                if (baselineDigest != Digest(preview.BeforeBuffer) || proposedDigest != Digest(preview.AfterBuffer) ||
+                    projectRevision != preview.ProjectRevision) return Refused("invalid_source_arguments");
+                var check = ReadVerified(preview.ObjectId, preview.Section, out var current);
+                if (check != null) return check;
+                dirtyState = current.DirtyState;
+                return CheckBaseline(preview, current);
+            }
+        }
+
+        // A successful predecessor attests either the full owner digest or the exact
+        // replacement XML. The current edit still has to match its reviewed section.
+        internal sealed class BatchPostImage
+        {
+            internal string StateDigest, BufferText;
+        }
+
+        internal SourceResult ApplyBatchEdit(string journalId, SourcePreview preview, BatchPostImage predecessor,
+            Func<bool> authorized, out BatchPostImage postImage, out string dirtyState)
+        {
+            lock (gate)
+            {
+                postImage = null;
+                dirtyState = null;
+                if (preview.Consumed) return Refused("preview_already_submitted");
+                var check = ReadVerified(preview.ObjectId, preview.Section, out var current);
+                if (check != null) return check;
+                dirtyState = current.DirtyState;
+                check = CheckBaseline(preview, current, predecessor);
+                if (check != null) return check;
+                if (!authorized() || !ContextMatches()) return Refused("approval_expired");
+
+                var effective = preview;
+                int retained = 0;
+                if (predecessor != null)
+                {
+                    string replacement;
+                    try { replacement = current.BuildReplacement(preview.After); }
+                    catch { return Refused("source_replacement_unmappable"); }
+                    if (!ValidBuffer(replacement)) return Refused("source_replacement_unmappable");
+                    // The preceding journal retains the XML pre-image. Automation
+                    // uses the section strings already retained by the preview.
+                    retained = automationInterface ? 0 : replacement.Length;
+                    if (!retention.TryReserve(retained)) return Refused("source_session_memory_limit");
+                    effective = new SourcePreview { ObjectId = preview.ObjectId, Section = preview.Section,
+                        PreviewId = preview.PreviewId, Before = preview.Before, After = preview.After,
+                        BeforeBuffer = automationInterface ? preview.BeforeBuffer : predecessor.BufferText,
+                        AfterBuffer = automationInterface ? preview.AfterBuffer : replacement,
+                        ProjectRevision = preview.ProjectRevision, BufferIdentity = preview.BufferIdentity,
+                        StateDigest = current.StateDigest, PhysicalFile = preview.PhysicalFile };
+                }
+
+                string postStateDigest = null;
+                try
+                {
+                    var result = Submit(journalId, effective, false, () => {
+                        if (preview.Consumed || !authorized()) return false;
+                        journals.Add(journalId, new SourceJournal { Preview = effective, Outcome = "unknown" });
+                        preview.Consumed = true;
+                        return true;
+                    }, () => {
+                        preview.Consumed = false;
+                        journals.Remove(journalId);
+                    }, (outcome, state) => {
+                        journals[journalId].Outcome = outcome;
+                        journals[journalId].PostStateDigest = postStateDigest = state;
+                    }, () => authorized() && ContextMatches(), releaseUnsupported: true);
+                    if (result.Status == "succeeded")
+                        postImage = new BatchPostImage { StateDigest = postStateDigest, BufferText = effective.AfterBuffer };
+                    return result;
+                }
+                finally
+                {
+                    if (retained != 0 && !journals.ContainsKey(journalId)) retention.Release(retained);
+                }
+            }
+        }
+
+        private SourceResult CheckBaseline(SourcePreview preview, SourceSnapshot current, BatchPostImage predecessor = null)
+        {
+            if (current.ApplyBlockedByDirtyState) return new SourceResult("conflict", "unsaved_editor_changes");
+            var stateDigest = predecessor == null ? preview.StateDigest : predecessor.StateDigest;
+            var bufferText = predecessor == null || automationInterface ? preview.BeforeBuffer : predecessor.BufferText;
+            if (current.StateDigest != stateDigest || current.Text != preview.Before || current.BufferText != bufferText ||
+                current.ProjectRevision != preview.ProjectRevision || !ReferenceEquals(current.BufferIdentity, preview.BufferIdentity) ||
+                !string.Equals(current.PhysicalFile, preview.PhysicalFile, StringComparison.OrdinalIgnoreCase))
+                return new SourceResult("conflict", "baseline_changed");
+            return null;
+        }
+
         private SourceResult Mutate(string operationId, string operation, SourcePreview preview, Func<bool> submitting,
             Action releaseSubmission, Action<string, string> completed)
         {
@@ -286,13 +383,8 @@ namespace TwinCatMcp.Engineering.Host
             bool isRollback = operation == "source.rollback";
             var check = ReadVerified(preview.ObjectId, preview.Section, out current, isRollback);
             if (check != null) return check;
-            if (current.ApplyBlockedByDirtyState)
-                return new SourceResult("conflict", "unsaved_editor_changes");
-            if (!string.Equals(current.StateDigest, preview.StateDigest, StringComparison.Ordinal) ||
-                !string.Equals(current.Text, preview.Before, StringComparison.Ordinal) ||
-                !string.Equals(current.BufferText, preview.BeforeBuffer, StringComparison.Ordinal) ||
-                !string.Equals(current.ProjectRevision, preview.ProjectRevision, StringComparison.Ordinal) ||
-                !ReferenceEquals(current.BufferIdentity, preview.BufferIdentity)) return new SourceResult("conflict", "baseline_changed");
+            check = CheckBaseline(preview, current);
+            if (check != null) return check;
             bool approved;
             try {
                 approved = consumeApproval(new SourceApproval { OperationId = operationId, Operation = operation,
@@ -308,6 +400,13 @@ namespace TwinCatMcp.Engineering.Host
             if (authorizationCurrent != null && !authorizationCurrent(operationId)) return Refused("approval_expired");
             // Approval callbacks may pump messages or change the binding.
             if (!ContextMatches()) return Refused("stale_context");
+            return Submit(operationId, preview, isRollback, submitting, releaseSubmission, completed,
+                () => authorizationCurrent == null || authorizationCurrent(operationId));
+        }
+
+        private SourceResult Submit(string operationId, SourcePreview preview, bool isRollback, Func<bool> submitting,
+            Action releaseSubmission, Action<string, string> completed, Func<bool> authorized, bool releaseUnsupported = false)
+        {
             if (!editor.HasVerifiedAtomicLiveBufferSemantics) return new SourceResult("unsupported", "atomic_live_buffer_unverified");
             // A native approval dialog can reenter the UI dispatcher. Claim only
             // once after it returns, even when another operation used the preview.
@@ -318,14 +417,16 @@ namespace TwinCatMcp.Engineering.Host
                 ExpectedBufferText = preview.BeforeBuffer, ReplacementBufferText = preview.AfterBuffer, ProjectRevision = preview.ProjectRevision,
                 BufferIdentity = preview.BufferIdentity, ExpectedStateDigest = preview.StateDigest,
                 IsRollback = isRollback,
-                AuthorizationCurrent = () => authorizationCurrent == null || authorizationCurrent(operationId) };
+                AuthorizationCurrent = authorized };
             SourceExchangeOutcome outcome;
             try { outcome = editor.CompareExchange(request); }
             catch { outcome = SourceExchangeOutcome.Unknown; }
             // These outcomes attest that the editor refused before any setter ran.
             if (outcome == SourceExchangeOutcome.Conflict || outcome == SourceExchangeOutcome.UnsavedEditorChanges ||
-                outcome == SourceExchangeOutcome.MixedLanguageOwner)
+                outcome == SourceExchangeOutcome.MixedLanguageOwner || (releaseUnsupported && outcome == SourceExchangeOutcome.Unsupported))
                 releaseSubmission();
+            if (releaseUnsupported && outcome == SourceExchangeOutcome.Unsupported)
+                return new SourceResult("unsupported", "source_exchange_unsupported");
             if (outcome == SourceExchangeOutcome.UnsavedEditorChanges)
                 return new SourceResult("conflict", "unsaved_editor_changes");
             if (outcome == SourceExchangeOutcome.MixedLanguageOwner)
@@ -473,9 +574,10 @@ namespace TwinCatMcp.Engineering.Host
             }
         }
 
-        private sealed class SourcePreview
+        internal sealed class SourcePreview
         {
             internal string ObjectId, Section, Before, After, BeforeBuffer, AfterBuffer, PreviewId, JournalId, ProjectRevision, StateDigest;
+            internal string PhysicalFile;
             internal object BufferIdentity;
             internal int ImageChars;
             internal bool Published, Consumed;

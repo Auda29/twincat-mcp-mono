@@ -125,8 +125,47 @@ internal static class SourcePolicyChecks
         Expect(editor.Writes == writes, "rebind prevents mutation");
 
         CheckRetentionBudget();
+        CheckBatchSubmission();
         Console.WriteLine("Source policy synthetic checks passed: " + checks);
         return 0;
+    }
+
+    private static void CheckBatchSubmission()
+    {
+        const string context = "batch-session";
+        const string target = "POU:Main", section = "implementation";
+        var editor = new FakeEditor(() => context);
+        var approvals = 0;
+        var policy = new SourcePolicy(editor, () => context, _ => { approvals++; return true; });
+        var id = Id();
+        var preview = policy.Preview(id, target, section, "replacement", deferPublication: true);
+        Status(preview, "succeeded", "prepare unpublished preview");
+        var baseline = (string)preview.Result["baselineDigest"];
+        var proposed = (string)preview.Result["proposedDigest"];
+        var revision = (string)preview.Result["projectRevision"];
+        Expect(policy.StageBatchEdit(id, baseline, proposed, revision, out _, out _).ErrorCode == "preview_not_found",
+            "batch cannot stage an unpublished preview");
+        policy.PublishPreview(id);
+        Expect(policy.StageBatchEdit(id, proposed, baseline, revision, out _, out _).ErrorCode == "invalid_source_arguments",
+            "batch rejects unmatched approval digests");
+        Expect(policy.StageBatchEdit(id, baseline, proposed, revision, out var staged, out _) == null,
+            "stage the published exact baseline");
+        var journalId = Id();
+        var refused = policy.ApplyBatchEdit(journalId, staged, null, () => false, out _, out _);
+        Expect(refused.ErrorCode == "approval_expired" && !staged.Consumed && editor.Writes == 0,
+            "authorization failure leaves the staged preview unconsumed");
+        editor.BeforeExchange = () => {
+            Expect(policy.GetJournal(journalId).Result["outcome"].Equals("unknown"), "journal is visible before setter");
+            editor.Text = "external edit";
+        };
+        Status(policy.ApplyBatchEdit(journalId, staged, null, () => true, out _, out _), "conflict", "batch final compare");
+        Expect(!staged.Consumed && policy.GetJournal(journalId).ErrorCode == "journal_not_found",
+            "pre-submission conflict releases the preview and journal");
+        editor.BeforeExchange = null;
+        editor.Text = "original";
+        Status(policy.ApplyBatchEdit(Id(), staged, null, () => true, out var image, out _), "succeeded", "batch submission");
+        Expect(staged.Consumed && image.BufferText == "replacement" && editor.Writes == 1 && approvals == 0,
+            "batch uses its existing authorization and returns a verified post-image");
     }
 
     private static void CheckRetentionBudget()
@@ -165,6 +204,7 @@ internal static class SourcePolicyChecks
         {
             return new SourceSnapshot { ContextIdentity = context(), ObjectId = objectId, Section = section,
                 Text = Text, BufferText = BufferPadding + Text, ProjectRevision = "project", BufferIdentity = this,
+                PhysicalFile = @"C:\fixture\Main.TcPOU", DirtyState = "clean",
                 BuildReplacement = text => BufferPadding + text,
                 IsExistingStructuredTextObject = Attested, IsOrdinaryPlcSource = Attested,
                 IsUnambiguousIdentity = Attested, IsVerifiedLiveBuffer = Attested };

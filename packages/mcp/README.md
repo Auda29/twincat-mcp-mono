@@ -262,7 +262,7 @@ through stdin and verifies requests over a local pipe.
 | --- | --- | --- | ---: |
 | Analysis | `--host-analysis-bootstrap-stdin` | `engineering-analysis-catalog.json` | 6 |
 | Build | `--host-bootstrap-stdin` | `engineering-catalog.json` | 11 |
-| Editor | `--host-editor-bootstrap-stdin` | `engineering-editor-catalog.json` | 16 |
+| Editor | `--host-editor-bootstrap-stdin` | `engineering-editor-catalog.json` | 17 |
 | Debug | `--host-debug-bootstrap-stdin` | `engineering-debug-catalog.json` | 20 |
 
 Analysis provides `tc_session_describe`, `tc_project_association`,
@@ -279,9 +279,12 @@ project and requires native approval before submission. Query the returned
 operation ID for status, diagnostics or output. Each build evidence read
 requires `targetOperationId`.
 
-Editor adds `plc_source_preview`, `plc_source_apply`, `plc_source_rollback`,
-`plc_source_journal` and `plc_source_create` to Build. Source mutations require
-native approval and the corresponding host capabilities.
+Editor adds `plc_source_preview`, `plc_source_apply`, `plc_source_apply_batch`,
+`plc_source_rollback`, `plc_source_journal` and `plc_source_create` to Build.
+Source mutations require native approval and the corresponding host capabilities.
+A batch accepts up to 20 staged previews and creation specs in one native
+review. It applies the items in order, stops at the first failure, and returns
+the journal ID of each submitted edit.
 
 Debug adds `plc_state`, `plc_read`, `plc_wait_until`, `plc_watch`,
 `plc_unwatch`, `plc_list_watches`, `plc_list_symbols`,

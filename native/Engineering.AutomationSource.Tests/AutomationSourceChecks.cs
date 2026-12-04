@@ -139,7 +139,8 @@ internal sealed class AutomationSourceChecks : IDisposable
     {
         var describe = Result(Call("session.describe", new { }));
         Expect((string)describe["sourceEditorKind"] == "automationInterfaceAndOpenXmlBuffer" &&
-            (string)Map(describe["capabilities"])["sourceCreate"] == "conditional", "Describe editor capabilities");
+            (string)Map(describe["capabilities"])["sourceCreate"] == "conditional" &&
+            Equals(Map(describe["capabilities"])["sourceApplyBatch"], Map(describe["capabilities"])["sourceApply"]), "Describe editor capabilities");
         var response = Call("source.targets", new { });
         Status(response, "succeeded");
         var rows = ((object[])Result(response)["targets"]).Select(Map).ToArray();
@@ -665,6 +666,125 @@ internal sealed class AutomationSourceChecks : IDisposable
             "Expiry on the final authorization check refuses before CreateChild");
     }
 
+    private static object EditItem(Dictionary<string, object> preview) => new {
+        op = "edit", previewId = preview["previewOperationId"], baselineDigest = preview["baselineDigest"],
+        proposedDigest = preview["proposedDigest"], projectRevision = preview["projectRevision"]
+    };
+
+    private Dictionary<string, object> BatchCreateArgs(string parent, string name, string kind)
+    {
+        var item = CreateArgs(parent, name, kind);
+        item.Remove("approvalExpiresUtc");
+        item.Add("op", "create");
+        return item;
+    }
+
+    private Dictionary<string, object> Batch(params object[] operations)
+    {
+        return Call("source.applyBatch", new { operations, approvalExpiresUtc = Expiry() });
+    }
+
+    private void ApplyBatch()
+    {
+        var declaration = Preview(mainId, "VAR\r\ncount : INT;\r\nEND_VAR", "declaration");
+        var implementation = Preview(mainId, "count := 42;");
+        var create = BatchCreateArgs("POUs", "FB_Helper", "fb");
+        create["declarationText"] = "FUNCTION_BLOCK FB_Helper\r\nVAR\r\nEND_VAR";
+        var createMethod = BatchCreateArgs("POUs^FB_Helper", "Start", "method");
+        object[] operations = { create, createMethod, EditItem(declaration), EditItem(implementation) };
+
+        Status(Batch(EditItem(declaration), EditItem(declaration)), "refused", "duplicate_batch_preview");
+        Status(Batch(EditItem(declaration), EditItem(Preview(mainId, "VAR\nEND_VAR", "declaration"))), "refused", "duplicate_batch_target");
+        Status(Batch(create, BatchCreateArgs("POUs", "fb_helper", "fb")), "refused", "duplicate_batch_target");
+        Status(Batch(createMethod, create), "refused", "creation_parent_not_found");
+        var collidingMember = BatchCreateArgs("POUs^Main", "M_New", "method");
+        Status(Batch(EditItem(declaration), collidingMember), "refused", "conflicting_batch_targets");
+        Status(Batch(collidingMember, EditItem(declaration)), "refused", "conflicting_batch_targets");
+        Status(Batch(), "refused", "invalid_source_arguments");
+        Status(Batch(Enumerable.Repeat<object>(create, 21).ToArray()), "refused", "invalid_source_arguments");
+        var oversizedText = new string('\x0001', 65536);
+        main.Decl = main.Impl = oversizedText;
+        var oversizedDecl = Preview(mainId, oversizedText, "declaration");
+        var oversizedImpl = Preview(mainId, oversizedText);
+        Status(Batch(EditItem(oversizedDecl), EditItem(oversizedImpl)), "refused", "source_batch_review_too_large");
+        main.Decl = declaration["beforeText"].ToString();
+        main.Impl = implementation["beforeText"].ToString();
+        Expect(approvals.Count == 0 && pous.CreateCount == 0, "Batch preflight refuses without approval or writes");
+
+        grant = false;
+        Status(Batch(operations), "refused", "approval_required");
+        Expect(approvals.Count == 1 && pous.CreateCount == 0 && main.Impl == implementation["beforeText"].ToString(),
+            "Batch denial leaves source and tree unchanged");
+        grant = true;
+        var response = Batch(operations);
+        Status(response, "succeeded");
+        var result = Result(response);
+        Expect(approvals.Count == 2 && pous.CreateCount == 1 && main.Decl == declaration["proposedText"].ToString() &&
+            main.Impl == implementation["proposedText"].ToString(), "One approval for four operations, including chained sections");
+        var helper = pous.Children.Single(child => child.Name == "FB_Helper");
+        Expect(helper.Children.Single().Name == "Start" && ((FullSource)helper).Decl == "FUNCTION_BLOCK FB_Helper\nVAR\nEND_VAR",
+            "The exact reviewed source is used for the pending parent and its method");
+
+        var approval = approvals.Last();
+        string expectedReview = serializer.Serialize(new object[] {
+            new { index = 0, op = "create", targetPath = "POUs^FB_Helper", parentPath = "POUs", name = "FB_Helper", kind = "fb",
+                returnType = (string)null, access = (string)null, createGet = false, createSet = false,
+                declarationText = "FUNCTION_BLOCK FB_Helper\nVAR\nEND_VAR", implementationText = (string)null },
+            new { index = 1, op = "create", targetPath = "POUs^FB_Helper^Start", parentPath = "POUs^FB_Helper", name = "Start", kind = "method",
+                returnType = (string)null, access = "PUBLIC", createGet = false, createSet = false,
+                declarationText = (string)null, implementationText = (string)null },
+            new { index = 2, op = "edit", previewId = declaration["previewOperationId"], objectId = mainId, section = "declaration",
+                source = "automationInterface", baselineDigest = declaration["baselineDigest"], proposedDigest = declaration["proposedDigest"],
+                projectRevision = declaration["projectRevision"], beforeText = declaration["beforeText"], proposedText = declaration["proposedText"] },
+            new { index = 3, op = "edit", previewId = implementation["previewOperationId"], objectId = mainId, section = "implementation",
+                source = "automationInterface", baselineDigest = implementation["baselineDigest"], proposedDigest = implementation["proposedDigest"],
+                projectRevision = implementation["projectRevision"], beforeText = implementation["beforeText"], proposedText = implementation["proposedText"] }
+        });
+        string expectedBaseline = serializer.Serialize(new[] {
+            new { index = 0, op = "create", target = "POUs^FB_Helper", baselineDigest = (string)null },
+            new { index = 1, op = "create", target = "POUs^FB_Helper^Start", baselineDigest = (string)null },
+            new { index = 2, op = "edit", target = mainId, baselineDigest = (string)declaration["baselineDigest"] },
+            new { index = 3, op = "edit", target = mainId, baselineDigest = (string)implementation["baselineDigest"] }
+        });
+        Expect(approval.Operation == "source.applyBatch" && approval.TargetObjectId == context.ProjectFile && approval.Section == "batch" &&
+            approval.PreviewId == null && approval.JournalId == null && approval.BeforeText == "" && approval.ProposedText == expectedReview &&
+            approval.BaselineDigest == Hash(expectedBaseline) && approval.ProposedDigest == Hash(expectedReview), "Exact ordered batch review and digests");
+        var rows = ((object[])result["results"]).Select(Map).ToArray();
+        Expect(result["batchOperationId"].Equals(approval.OperationId.ToString("D")) && (int)result["totalCount"] == 4 &&
+            (int)result["appliedCount"] == 4 && result["failedIndex"] == null && result["source"].Equals("automationInterface") &&
+            rows.All(row => row["status"].Equals("succeeded")) && rows[1]["physicalFile"].Equals(helper.PhysicalFile),
+            "Batch report contains every item and its observed identity");
+        var firstJournalId = (string)rows[2]["journalOperationId"];
+        var secondJournalId = (string)rows[3]["journalOperationId"];
+        Expect(firstJournalId != secondJournalId && firstJournalId != approval.OperationId.ToString("D"), "Distinct per-edit journals");
+        foreach (var journalId in new[] { secondJournalId, firstJournalId })
+        {
+            var journal = Result(Call("source.journal", new { journalId }));
+            Expect(journal["outcome"].Equals("succeeded"), "Batch edit journal resolves");
+            Status(Call("source.rollback", RollbackArgs(journal, Guid.Parse(journalId))), "succeeded");
+        }
+        Expect(main.Decl == declaration["beforeText"].ToString() && main.Impl == implementation["beforeText"].ToString() &&
+            helper.Children.Single().Name == "Start", "Reverse-order rollback restores both edits");
+    }
+
+    private void ApplyBatchMembers()
+    {
+        var parent = BatchCreateArgs("POUs", "FB_Members", "fb");
+        parent["declarationText"] = "FUNCTION_BLOCK FB_Members";
+        var first = BatchCreateArgs("POUs^FB_Members", "Start", "method");
+        first["implementationText"] = "a := 1;";
+        var second = BatchCreateArgs("POUs^FB_Members", "Reset", "method");
+        var response = Batch(parent, first, second);
+        Status(response, "succeeded");
+        var owner = pous.Children.Single(child => child.Name == "FB_Members");
+        Expect(owner.Children.Select(child => child.Name).SequenceEqual(new[] { "Start", "Reset" }) &&
+            approvals.Count == 1, "Multiple pending-parent members use verified post-creation evidence");
+
+        onApproval = () => main.Impl = "changed outside the batch";
+        Status(Batch(BatchCreateArgs("POUs^Main", "Late", "method")), "conflict", "creation_parent_changed");
+        Expect(main.CreateCount == 0, "Member creation rechecks the approved owner baseline");
+    }
+
     public static int Main()
     {
         using (var fixture = new AutomationSourceChecks())
@@ -677,6 +797,8 @@ internal sealed class AutomationSourceChecks : IDisposable
         using (var fixture = new AutomationSourceChecks()) fixture.PreviewReplayBudget();
         using (var fixture = new AutomationSourceChecks()) fixture.MixedOwner();
         using (var fixture = new AutomationSourceChecks()) fixture.Create();
+        using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatch();
+        using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchMembers();
         using (var fixture = new AutomationSourceChecks()) fixture.CreationApprovalExpiresBeforeSubmission();
         using (var fixture = new AutomationSourceChecks()) fixture.CreationDiskBoundary();
         using (var fixture = new AutomationSourceChecks(nestedProjectDirectory: true)) fixture.CaseSensitiveCreationBoundary();

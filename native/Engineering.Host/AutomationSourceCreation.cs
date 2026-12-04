@@ -42,7 +42,7 @@ namespace TwinCatMcp.Engineering.Host
 
         private static readonly string[] Keys = {
             "parentPath", "name", "kind", "returnType", "access", "createGet", "createSet",
-            "declarationText", "implementationText", "approvalExpiresUtc"
+            "declarationText", "implementationText"
         };
         internal const int MaxTreeDepth = 32;
         private const int MaxTreePathLength = 512;
@@ -67,13 +67,19 @@ namespace TwinCatMcp.Engineering.Host
         internal bool IsMember { get { return ItemType == 608 || ItemType == 609 || ItemType == 611; } }
         internal string Folder { get { return ItemType == 606 ? "DUTs" : ItemType == 615 ? "GVLs" : "POUs"; } }
 
-        internal static AutomationSourceCreation Parse(Dictionary<string, object> args)
+        internal static AutomationSourceCreation Parse(Dictionary<string, object> args) => ParseCore(args, requireApprovalExpiry: true);
+
+        internal static AutomationSourceCreation ParseBatch(Dictionary<string, object> args) => ParseCore(args, requireApprovalExpiry: false);
+
+        private static AutomationSourceCreation ParseCore(Dictionary<string, object> args, bool requireApprovalExpiry)
         {
-            if (args.Keys.Except(Keys, StringComparer.Ordinal).Any()) return null;
+            string extraKey = requireApprovalExpiry ? "approvalExpiresUtc" : "op";
+            if (args.Keys.Any(key => key != extraKey && !Keys.Contains(key, StringComparer.Ordinal))) return null;
             var parent = Text(args, "parentPath");
             var name = Text(args, "name");
             var kind = Text(args, "kind");
-            if (!ValidTreePath(parent) || !ValidName(name) || Text(args, "approvalExpiresUtc") == null) return null;
+            if (!ValidTreePath(parent) || !ValidName(name) ||
+                (requireApprovalExpiry ? Text(args, extraKey) == null : Text(args, extraKey) != "create")) return null;
             int itemType;
             switch (kind)
             {

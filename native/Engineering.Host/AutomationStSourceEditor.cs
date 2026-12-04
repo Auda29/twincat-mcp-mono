@@ -108,7 +108,7 @@ namespace TwinCatMcp.Engineering.Host
             var dirt = ObserveDirty(target.Owner);
             RequireContext();
             return new SourceSnapshot {
-                ContextIdentity = context, ObjectId = objectId, Section = section, Text = state.Text, BufferText = state.Text,
+                ContextIdentity = context, ObjectId = objectId, Section = section, Text = state.Text, BufferText = state.Text, PhysicalFile = target.PhysicalFile,
                 StateDigest = stateDigest, BufferIdentity = target.Item, ProjectRevision = Revision(binding, target),
                 BuildReplacement = value => value, DirtyState = dirt.Label,
                 ApplyBlockedByDirtyState = HasXmlBuffer(target.PhysicalFile) || !CanWrite(target, dirt, stateDigest, isRollback), IsVerifiedAutomationSource = true,
@@ -162,27 +162,60 @@ namespace TwinCatMcp.Engineering.Host
             finally { writing = false; }
         }
 
+        internal sealed class CreationEvidence
+        {
+            internal object ParentIdentity;
+            internal string MappingDigest, Destination, ParentDigest;
+            internal DirtyEvidence Dirty;
+        }
+
+        internal SourceResult StageCreation(AutomationSourceCreation request, out CreationEvidence evidence)
+        {
+            evidence = null;
+            if (writing) return new SourceResult("conflict", "source_mutation_in_progress");
+            try
+            {
+                ObserveCreation(request, null, out _, out evidence);
+                return null;
+            }
+            catch (MixedLanguageOwnerException) { return new SourceResult("unsupported", MixedLanguageOwnerException.ErrorCode); }
+            catch (PlcProjectAssociationException e) { return new SourceResult(e.Status, e.Code); }
+            catch { return new SourceResult("refused", "source_creation_preflight_unavailable"); }
+        }
+
         internal SourceResult Create(AutomationSourceCreation request, Func<bool> approve, Func<bool> authorizationCurrent)
         {
+            return CreateCore(request, approve, authorizationCurrent, null, false, out _);
+        }
+
+        internal SourceResult CreateBatchItem(AutomationSourceCreation request, CreationEvidence expected,
+            Func<bool> authorizationCurrent, bool captureOwner, out CreationEvidence postOwner)
+        {
+            return CreateCore(request, null, authorizationCurrent, expected, captureOwner, out postOwner);
+        }
+
+        private SourceResult CreateCore(AutomationSourceCreation request, Func<bool> approve, Func<bool> authorizationCurrent,
+            CreationEvidence expected, bool captureOwner, out CreationEvidence postOwner)
+        {
+            postOwner = null;
             if (writing) return new SourceResult("conflict", "source_mutation_in_progress");
             bool submitted = false;
             writing = true;
             try
             {
-                var binding = Resolve();
-                var parent = ValidateCreationParent(binding, request, out var destination);
-                string parentImage = CreationParentImage(parent, request);
-                if (!request.IsMember) RequireAvailableFile(destination);
-                if (!approve()) return new SourceResult("refused", "approval_required");
+                if (approve != null)
+                {
+                    ObserveCreation(request, null, out _, out expected);
+                    if (!approve()) return new SourceResult("refused", "approval_required");
+                }
                 if (!authorizationCurrent()) return new SourceResult("refused", "approval_expired");
 
-                var current = Resolve();
-                var currentParent = ValidateCreationParent(current, request, out var currentDestination);
-                if (binding.MappingDigest != current.MappingDigest || !ReferenceEquals(parent.Item, currentParent.Item) ||
-                    !string.Equals(destination, currentDestination, StringComparison.Ordinal) || parentImage != CreationParentImage(currentParent, request) ||
+                var current = ObserveCreation(request, expected, out var currentParent, out var evidence, checkDestination: false);
+                if (expected == null || expected.ParentDigest != evidence.ParentDigest ||
                     !authorizationCurrent() || !ContextMatches())
                     return new SourceResult("conflict", "creation_parent_changed");
 
+                var currentDestination = evidence.Destination;
                 if (!request.IsMember) RequireAvailableFile(currentDestination);
                 if (!authorizationCurrent()) return new SourceResult("refused", "approval_expired");
                 if (!ContextMatches()) return new SourceResult("conflict", "creation_parent_changed");
@@ -202,6 +235,17 @@ namespace TwinCatMcp.Engineering.Host
                 if (!ContextMatches() || (request.Declaration != null && GetText(target, "declaration") != request.Declaration) ||
                     (request.Implementation != null && GetText(target, "implementation") != request.Implementation)) return UnknownCreation();
                 if (target.TreePath != request.TargetPath || FindTarget(current.Root, target.ObjectId)?.Item != target.Item) return UnknownCreation();
+                if (captureOwner)
+                {
+                    var owner = target.Owner;
+                    var state = CaptureSource(owner, "declaration");
+                    if (request.IsMember && state.DigestWithoutSubtree(target.TreePath) != evidence.ParentDigest)
+                        return UnknownCreation();
+                    var dirt = ObserveDirty(owner);
+                    if (!dirt.Verified || HasXmlBuffer(owner.PhysicalFile) || !ContextMatches()) return UnknownCreation();
+                    postOwner = new CreationEvidence { ParentIdentity = owner.Item, MappingDigest = current.MappingDigest,
+                        ParentDigest = state.Digest, Destination = owner.PhysicalFile, Dirty = dirt };
+                }
                 return new SourceResult("succeeded", result: Describe(target, "fileWrittenProjectPendingSave"));
             }
             catch (MixedLanguageOwnerException) { return submitted ? UnknownCreation() : new SourceResult("unsupported", MixedLanguageOwnerException.ErrorCode); }
@@ -463,13 +507,31 @@ namespace TwinCatMcp.Engineering.Host
             catch (DirectoryNotFoundException) { }
         }
 
-        private string CreationParentImage(Target parent, AutomationSourceCreation request)
+        private Binding ObserveCreation(AutomationSourceCreation request, CreationEvidence expected, out Target parent,
+            out CreationEvidence evidence, bool checkDestination = true)
         {
-            if (!request.IsMember) return null;
-            var digest = CaptureSource(parent, "declaration").Digest;
-            if (!ObserveDirty(parent).Clean || HasXmlBuffer(parent.PhysicalFile))
-                throw new PlcProjectAssociationException("conflict", "unsaved_editor_changes");
-            return digest;
+            var binding = Resolve();
+            parent = ValidateCreationParent(binding, request, out var destination);
+            if (expected != null && (expected.MappingDigest != binding.MappingDigest ||
+                !ReferenceEquals(expected.ParentIdentity, parent.Item) || expected.Destination != destination))
+                throw new PlcProjectAssociationException("conflict", "creation_parent_changed");
+
+            string parentDigest = null;
+            if (request.IsMember)
+            {
+                parentDigest = CaptureSource(parent, "declaration").Digest;
+                var dirtyState = ObserveDirty(parent);
+                // Only a preceding verified creation in this batch can authorize
+                // a dirty member owner. Match independent editor evidence as well.
+                if (HasXmlBuffer(parent.PhysicalFile) ||
+                    (!dirtyState.Clean && !(expected?.Dirty?.MatchesCreation(dirtyState) ?? false)))
+                    throw new PlcProjectAssociationException("conflict", "unsaved_editor_changes");
+            }
+            else if (checkDestination) RequireAvailableFile(destination);
+            RequireContext();
+            evidence = new CreationEvidence { ParentIdentity = parent.Item, MappingDigest = binding.MappingDigest,
+                Destination = destination, ParentDigest = parentDigest };
+            return binding;
         }
 
         private Target CreateChild(Target parent, string name, int itemType, string[] info)
@@ -864,6 +926,19 @@ namespace TwinCatMcp.Engineering.Host
             internal int Selected = -1;
             internal string Text { get { return Parts[Selected]; } }
             internal string Digest { get { return SourcePolicy.Fingerprint(Parts.ToArray()); } }
+            internal string DigestWithoutSubtree(string path)
+            {
+                var prefix = path + "^";
+                var remaining = new List<string>(Parts.Count);
+                for (int i = 0; i < Parts.Count; i += 3)
+                {
+                    if (Parts[i] == path || Parts[i].StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    remaining.Add(Parts[i]);
+                    remaining.Add(Parts[i + 1]);
+                    remaining.Add(Parts[i + 2]);
+                }
+                return SourcePolicy.Fingerprint(remaining.ToArray());
+            }
             internal string WithReplacement(string replacement)
             {
                 var copy = Parts.ToArray();
@@ -872,14 +947,19 @@ namespace TwinCatMcp.Engineering.Host
             }
         }
         private sealed class OwnedState { internal bool AllowsApply; internal string Digest; internal object Owner; internal DirtyEvidence Dirty; }
-        private sealed class UnsavedDocument { internal object Identity; internal string Moniker, TextDigest; }
-        private sealed class DirtyEvidence
+        internal sealed class UnsavedDocument { internal object Identity; internal string Moniker, TextDigest; }
+        internal sealed class DirtyEvidence
         {
             internal bool? HostDirty;
             internal UnsavedDocument[] Unsaved;
             internal bool Verified { get { return Unsaved != null && (HostDirty.HasValue || Unsaved.Length != 0); } }
             internal bool Clean { get { return HostDirty == false && Unsaved != null && Unsaved.Length == 0; } }
             internal string Label { get { return Clean ? "clean" : Verified ? "dirty" : "unknown"; } }
+            internal bool MatchesCreation(DirtyEvidence current)
+            {
+                return Matches(current) || (Verified && current.Verified && HostDirty.HasValue &&
+                    HostDirty == current.HostDirty && Unsaved.Length == 0 && current.Unsaved.Length == 0);
+            }
             internal bool Matches(DirtyEvidence current)
             {
                 return Verified && current.Verified && HostDirty == current.HostDirty && Unsaved.Length > 0 && Unsaved.Length == current.Unsaved.Length &&

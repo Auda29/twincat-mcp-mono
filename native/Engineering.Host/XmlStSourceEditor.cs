@@ -79,7 +79,7 @@ namespace TwinCatMcp.Engineering.Host
                     var sourceDirty = dirty(target.Path);
                     if (!sourceDirty.HasValue) return null;
                     return new SourceSnapshot { ContextIdentity = contextIdentity, ObjectId = objectId, Section = section,
-                        Text = map.Text, BufferText = xml, ProjectRevision = lease.Hash, BufferIdentity = buffer,
+                        Text = map.Text, BufferText = xml, ProjectRevision = lease.Hash, BufferIdentity = buffer, PhysicalFile = target.Path,
                         DirtyState = sourceDirty.Value ? "dirty" : "clean",
                         BuildReplacement = value => { string result; return XmlStSectionMap.TryReplace(xml, target.Id, target.Name, section, map.Text, value, out result) ? result : null; },
                         IsExistingStructuredTextObject = true, IsOrdinaryPlcSource = true,

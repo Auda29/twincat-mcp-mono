@@ -18,6 +18,7 @@ tools. Editor (`--host-editor-bootstrap-stdin`) adds these five tools to Build.
 
 - `plc_source_preview`
 - `plc_source_apply`
+- `plc_source_apply_batch`
 - `plc_source_rollback`
 - `plc_source_journal`
 - `plc_source_create`
@@ -349,16 +350,17 @@ and `provenance`; optional `output`, `diagnostics`, `result` and `error` are
 bounded. Status is one of `accepted`, `running`, `succeeded`, `failed`,
 `refused`, `conflict`, `cancelled`, `unknown`, or `unsupported`. Provenance
 includes the observed context, time and source. Source values include `liveBuffer`,
-`liveAttachedDocument`, `automationInterface`, `savedFile` and `unknown`. Automation
-Interface provenance reports persistence. Dirty state is `clean`, `dirty` or `unknown`.
+`liveAttachedDocument`, `automationInterface`, `savedFile`, `mixed` and `unknown`.
+Mutation provenance reports persistence where available. Dirty state is `clean`, `dirty` or `unknown`.
 Errors are sanitized and do not expose capability or approval material.
 
 Operations include `session.ping`, `session.describe`, `project.association`,
 `build.start`, `operation.get`, `operation.cancel`,
 `diagnostics.read`, `diagnostics.navigate`, `output.read`, `ide.diagnostics.read`, `ide.output.read`,
 `source.targets`, `source.read`, `source.preview`,
-`source.apply`, `source.rollback`, `source.journal` and `source.create`.
-`build.start`, `source.apply`, `source.rollback` and `source.create` require explicit native approval. Read calls cannot trigger
+`source.apply`, `source.applyBatch`, `source.rollback`, `source.journal` and `source.create`.
+`build.start`, `source.apply`, `source.applyBatch`, `source.rollback` and `source.create`
+require explicit native approval. Read calls cannot trigger
 builds or mutation. `operation.get` and `operation.cancel` use a distinct
 `arguments.targetOperationId` UUID; cancel is not an Analysis read operation.
 Operations may be unsupported; a missing implementation
@@ -547,6 +549,66 @@ in the native approval UI and supports the larger transport bounds. Build and
 Debug profiles leave both source callbacks null. Activation, download, online
 change, login, runtime writes, forcing, start, stop and deletion remain excluded.
 
+### Staged change-set approval
+
+`session.describe` reports `capabilities.sourceApplyBatch` with the same
+availability as `sourceApply`. The Editor profile exposes
+`plc_source_apply_batch` as `source.applyBatch`. Its protocol arguments are
+exactly `operations` (an ordered array of 1–20 items) and `approvalExpiresUtc`.
+An edit item uses `op: "edit"`, `previewId`, `baselineDigest`,
+`proposedDigest` and `projectRevision` from an apply-capable preview. A create
+item uses `op: "create"` and the regular creation fields. Only the outer
+request carries the expiry.
+
+The provider stages and checks the entire batch before one approval. A member
+can use a function block or program staged for creation earlier in the batch.
+Duplicate preview IDs, duplicate edit sections and duplicate creation targets
+are rejected. Creating a member and editing its owning physical file in the
+same batch is refused with `conflicting_batch_targets`. Separate sections in
+the same physical file can be edited in order using the preceding verified
+post-image.
+
+The existing `ApprovalRequest` carries these values for native review:
+
+- `Operation` is `source.applyBatch`, `TargetObjectId` is the bound project file,
+  and `Section` is `batch`. `PreviewId`, `JournalId`, `Configuration` and
+  `Platform` are null. `BeforeText` is the empty string.
+- `RawRequestJson` is the exact incoming request and `CanonicalRequestDigest`
+  is its lowercase SHA-256 over UTF-8 bytes.
+- `ProposedText` is a compact .NET `JavaScriptSerializer` JSON array in request
+  order. The zero-based `index` and key order below are part of the serialized
+  payload. `ProposedDigest` is the lowercase SHA-256 of those exact UTF-8 bytes.
+- `BaselineDigest` is the lowercase SHA-256 of the UTF-8 bytes of a second
+  compact array. Each object has the keys `index`, `op`, `target`,
+  `baselineDigest` in that order. For an edit, `target` is its `objectId` and
+  the digest is the staged baseline digest. For a creation, `target` is its
+  `targetPath` and the digest is JSON null.
+
+| Item | Ordered keys in `ProposedText` |
+| --- | --- |
+| Edit | `index`, `op`, `previewId`, `objectId`, `section`, `source`, `baselineDigest`, `proposedDigest`, `projectRevision`, `beforeText`, `proposedText` |
+| Create | `index`, `op`, `targetPath`, `parentPath`, `name`, `kind`, `returnType`, `access`, `createGet`, `createSet`, `declarationText`, `implementationText` |
+
+Edit text comes from the cached preview and `source` is `automationInterface`
+or `liveBuffer`. Creation fields contain the effective defaults. The provider
+normalizes supplied creation text to LF, includes null for omitted text or
+return type, defaults access to `PUBLIC` for methods and properties, and
+defaults both accessor flags to false. The review JSON is capped at 1 MiB.
+
+After approval, the provider rechecks authorization, context and live state
+for each item. It stops at the first failure and reports each later item as
+`skipped`. The response carries `batchOperationId`, `totalCount`, `appliedCount`,
+`failedIndex` (null on success), `source`, `dirtyState`, `persistence`, and the
+ordered `results`. Source is `mixed` when the staged operations use both
+editor backends. Persistence summarizes the possible effects of successful
+and uncertain items. Dirty state summarizes the available source observations.
+Only submitted edits get a `journalOperationId`. For chained XML edits, the
+receipt and journal digests describe the effective whole-buffer images. Roll
+back same-file edits in reverse execution order using their journal digests
+and project revisions. Creations have no edit journal. A partial batch leaves
+its successful prefix applied. Inspect live source after an `unknown` result
+and avoid resubmission.
+
 ### Open XML editor scope
 
 `Create` exposes no editor access. `CreateWithEditorAccess` receives a trusted
@@ -708,5 +770,5 @@ are capped at 1 MiB each. The authenticated request and response frames are
 capped at 2 MiB each. Handshake frames are capped at 4 KiB. Authentication
 failure closes the connection. The client pipe timeout defaults to 30 seconds.
 MCP dispatch uses 125 seconds for mutations that carry a native approval
-expiry (`build.start`, `source.apply`, `source.rollback`, and `source.create`).
+expiry (`build.start`, `source.apply`, `source.applyBatch`, `source.rollback`, and `source.create`).
 A timeout never triggers another dispatch.

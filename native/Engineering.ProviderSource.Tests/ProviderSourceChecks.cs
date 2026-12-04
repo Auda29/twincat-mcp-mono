@@ -49,6 +49,114 @@ static class Checks
     static string Hash(string text) { using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(text))).Replace("-", "").ToLowerInvariant(); }
     static Dictionary<string, object> Result(Dictionary<string, object> response) { return (Dictionary<string, object>)response["result"]; }
     static string Status(Dictionary<string, object> response) { return (string)response["status"]; }
+    static void CheckBatch(string dir, string project, string projectXml, string source, string original, HostContext context)
+    {
+        const string suffix = "|11111111-1111-1111-1111-111111111111|Main";
+        var secondPath = Path.Combine(dir, "Second.TcPOU");
+        File.WriteAllText(secondPath, "untouched second fixture");
+        File.WriteAllText(project, projectXml.Replace("</ItemGroup>", "<Compile Include=\"Second.TcPOU\" /></ItemGroup>"));
+        var first = new Buffer { Text = original };
+        var second = new Buffer { Text = original };
+        bool secondVisible = true;
+        int approvals = 0;
+        var json = new JavaScriptSerializer();
+        string lastRequest = null;
+        using (var provider = EngineeringProviderFactory.CreateWithEditorAccess(new object(), path => path != project,
+            () => context, _ => { approvals++; return true; }, new Inline(),
+            path => path == source ? first : path == secondPath && secondVisible ? second : null))
+        {
+            Dictionary<string, object> Call(string operation, object args, Guid? id = null)
+            {
+                var request = json.Serialize(new { protocolVersion = 1, sessionId = context.SessionId.ToString("D"),
+                    operationId = (id ?? Guid.NewGuid()).ToString("D"), operation, expected = new {
+                        idePid = context.IdePid, ideStartedUtc = context.IdeStartedUtc.ToString("o"),
+                        solutionFile = context.SolutionFile, projectFile = context.ProjectFile, contextEpoch = context.ContextEpoch
+                    }, arguments = args });
+                lastRequest = request;
+                return (Dictionary<string, object>)json.DeserializeObject(provider.DispatchAsync(request, CancellationToken.None).GetAwaiter().GetResult());
+            }
+            object Stage(string file, string section, string text)
+            {
+                var response = Call("source.preview", new { objectId = file + suffix, section, proposedText = text });
+                Require(Status(response) == "succeeded", json.Serialize(response));
+                var p = Result(response);
+                return new { op = "edit", previewId = p["previewOperationId"], baselineDigest = p["baselineDigest"],
+                    proposedDigest = p["proposedDigest"], projectRevision = p["projectRevision"] };
+            }
+            Dictionary<string, object> Batch(Guid id, params object[] operations)
+            {
+                return Call("source.applyBatch", new { operations, approvalExpiresUtc = DateTime.UtcNow.AddSeconds(90).ToString("o") }, id);
+            }
+            Dictionary<string, object> Row(Dictionary<string, object> response, int index) =>
+                (Dictionary<string, object>)((object[])Result(response)["results"])[index];
+            Dictionary<string, object> ReadJournal(Dictionary<string, object> row)
+            {
+                var response = Call("source.journal", new { journalId = row["journalOperationId"] });
+                Require(Status(response) == "succeeded", json.Serialize(response));
+                return Result(response);
+            }
+            void Undo(Dictionary<string, object> row)
+            {
+                var journal = ReadJournal(row);
+                var response = Call("source.rollback", new { journalId = row["journalOperationId"],
+                    baselineDigest = journal["proposedDigest"], proposedDigest = journal["baselineDigest"],
+                    projectRevision = journal["projectRevision"], approvalExpiresUtc = DateTime.UtcNow.AddSeconds(90).ToString("o") });
+                Require(Status(response) == "succeeded", json.Serialize(response));
+            }
+
+            var declaration = Stage(source, "declaration", "PROGRAM Main\nVAR x : INT; END_VAR");
+            var implementation = Stage(source, "implementation", "x := 2;");
+            var applied = Batch(Guid.NewGuid(), declaration, implementation);
+            Require(Status(applied) == "succeeded" && first.Applies == 2 && approvals == 1, json.Serialize(applied));
+            Require(first.Text == original.Replace("PROGRAM Main", "PROGRAM Main\nVAR x : INT; END_VAR").Replace("a := 1;", "x := 2;"),
+                "Both XML changes are applied to the same buffer");
+            Require(Row(applied, 1)["baselineDigest"].Equals(Row(applied, 0)["proposedDigest"]),
+                "The second journal uses the first journal's verified whole-buffer post-image");
+            Undo(Row(applied, 1));
+            Undo(Row(applied, 0));
+            Require(first.Text == original && first.Applies == 4, "Both XML changes can be rolled back");
+
+            declaration = Stage(source, "declaration", "PROGRAM Main\nVAR y : INT; END_VAR");
+            var secondEdit = Stage(secondPath, "implementation", "a := 3;");
+            var skippedEdit = Stage(secondPath, "declaration", "PROGRAM Main\nVAR z : INT; END_VAR");
+            first.AfterApply = () => second.Text = original.Replace("a := 1;", "a := 99;");
+            var conflict = Batch(Guid.NewGuid(), declaration, secondEdit, skippedEdit);
+            Require(Status(conflict) == "conflict" && (int)Result(conflict)["appliedCount"] == 1 &&
+                (int)Result(conflict)["failedIndex"] == 1 && Row(conflict, 1)["error"].Equals("baseline_changed") &&
+                Row(conflict, 2)["status"].Equals("skipped") && Row(conflict, 2)["error"].Equals("prior_batch_operation_failed") &&
+                Row(conflict, 2)["journalOperationId"] == null && second.Applies == 0, json.Serialize(conflict));
+            first.AfterApply = null;
+            Undo(Row(conflict, 0));
+            second.Text = original;
+            var recovered = Batch(Guid.NewGuid(), secondEdit, skippedEdit);
+            Require(Status(recovered) == "succeeded" && second.Applies == 2, "Conflicting and skipped previews were not consumed");
+            Undo(Row(recovered, 1));
+            Undo(Row(recovered, 0));
+
+            declaration = Stage(source, "declaration", "PROGRAM Main\nVAR p : INT; END_VAR");
+            secondEdit = Stage(secondPath, "implementation", "a := 4;");
+            skippedEdit = Stage(source, "implementation", "a := 5;");
+            second.AfterApply = () => secondVisible = false;
+            var uncertainId = Guid.NewGuid();
+            var uncertain = Batch(uncertainId, declaration, secondEdit, skippedEdit);
+            var exactRequest = lastRequest;
+            Require(Status(uncertain) == "unknown" && (int)Result(uncertain)["appliedCount"] == 1 &&
+                (int)Result(uncertain)["failedIndex"] == 1 && Row(uncertain, 2)["status"].Equals("skipped"), json.Serialize(uncertain));
+            Require(ReadJournal(Row(uncertain, 0))["outcome"].Equals("succeeded") &&
+                ReadJournal(Row(uncertain, 1))["outcome"].Equals("unknown"), "Both the prior success and uncertain submission retain journals");
+            var appliedCount = first.Applies + second.Applies;
+            var approvalCount = approvals;
+            var sameRequest = provider.DispatchAsync(exactRequest, CancellationToken.None).GetAwaiter().GetResult();
+            Require(sameRequest == json.Serialize(uncertain), "An exact replay returns the cached unknown response");
+            var replay = Call("source.applyBatch", new { operations = Array.Empty<object>(), approvalExpiresUtc = DateTime.UtcNow.AddSeconds(90).ToString("o") }, uncertainId);
+            Require(Status(replay) == "refused" && replay["error"].Equals("operation_id_reused") &&
+                approvals == approvalCount && first.Applies + second.Applies == appliedCount, "Reusing the batch ID never dispatches more writes");
+            Undo(Row(uncertain, 0));
+            Require(Status(Batch(Guid.NewGuid(), skippedEdit)) == "succeeded", "An unknown leaves skipped previews usable after baseline restoration");
+            Require(File.ReadAllText(source) == "untouched fixture" && File.ReadAllText(secondPath) == "untouched second fixture", "XML batch does not save either file");
+        }
+    }
+
     static void Main()
     {
         string dir = Path.Combine(Path.GetTempPath(), "provider-source-" + Guid.NewGuid().ToString("D"));
@@ -146,13 +254,15 @@ static class Checks
                 expectedOperation = uncertainId; expectedOperationName = "source.apply"; expectedPreview = previewId.ToString("D"); expectedJournal = null;
                 expectedBaseline = (string)p["baselineDigest"]; expectedProposed = (string)p["proposedDigest"]; expectedExpiry = expiry;
                 var uncertain = call(uncertainId, "source.apply", new { previewId = previewId.ToString("D"), approvalExpiresUtc = expiry.ToString("o"), baselineDigest = (string)p["baselineDigest"], proposedDigest = (string)p["proposedDigest"], projectRevision = (string)p["projectRevision"] });
-                Require(Status(uncertain) == "unknown", "identity loss: " + json.Serialize(uncertain));
+                var exactRequest = lastRequest;
+            Require(Status(uncertain) == "unknown", "identity loss: " + json.Serialize(uncertain));
                 var repeat = call(uncertainId, "source.apply", new { previewId = previewId.ToString("D"), approvalExpiresUtc = expiry.ToString("o"), baselineDigest = (string)p["baselineDigest"], proposedDigest = (string)p["proposedDigest"], projectRevision = (string)p["projectRevision"] });
                 Require(Status(repeat) == "unknown" && buffer.Applies == 4, "unknown replay must not mutate");
                 var journal = call(Guid.NewGuid(), "source.journal", new { journalId = uncertainId.ToString("D") });
                 Require(Status(journal) == "succeeded" && (string)Result(journal)["outcome"] == "unknown" && (string)Result(journal)["proposedText"] == "a := 4;", "unknown journal: " + json.Serialize(journal));
                 Require(File.ReadAllText(source) == "untouched fixture", "source disk modified");
             }
+            CheckBatch(dir, project, projectXml, source, original, context);
             Console.WriteLine("Provider source end-to-end fixture checks passed");
         } finally {
             if (!Path.GetFullPath(dir).StartsWith(Path.Combine(Path.GetTempPath(), "provider-source-"), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException();
