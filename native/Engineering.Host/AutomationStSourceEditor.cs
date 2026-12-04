@@ -241,9 +241,9 @@ namespace TwinCatMcp.Engineering.Host
                     return UnknownCreation();
                 var postDirty = captureOwner || (approve == null && request.IsMember) ? ObserveDirty(owner) : null;
                 if (!ContextMatches()) return UnknownCreation();
-                if (captureOwner)
+                if (captureOwner && postDirty.Verified)
                 {
-                    if (!postDirty.Verified || HasXmlBuffer(owner.PhysicalFile) || !ContextMatches()) return UnknownCreation();
+                    if (HasXmlBuffer(owner.PhysicalFile) || !ContextMatches()) return UnknownCreation();
                     postOwner = new CreationEvidence { ParentIdentity = owner.Item, MappingDigest = current.MappingDigest,
                         ParentDigest = state.Digest, Destination = owner.PhysicalFile, Dirty = postDirty };
                 }

@@ -822,6 +822,33 @@ internal sealed class AutomationSourceChecks : IDisposable
             "Even the final member reports the observed post-write dirty state in the receipt and provenance");
     }
 
+    private void ApplyBatchMembersWithUnverifiedPostWriteDirtyState()
+    {
+        int observationFailures = 0;
+        main.Written = file => {
+            MarkDirty(file);
+            documents.BeforeCount = () => {
+                documents.BeforeCount = null;
+                observationFailures++;
+                throw new InvalidOperationException("Document enumeration failed.");
+            };
+        };
+        var first = BatchCreateArgs("POUs^Main", "Start", "method");
+        first["implementationText"] = "a := 1;";
+        var second = BatchCreateArgs("POUs^Main", "Reset", "method");
+
+        var response = Batch(first, second);
+        Status(response, "conflict", "unsaved_editor_changes");
+        var result = Result(response);
+        var rows = ((object[])result["results"]).Select(Map).ToArray();
+        var created = (FullSource)main.Children.Single(child => child.Name == "Start");
+        Expect(observationFailures == 1 && created.Impl == "a := 1;" && main.CreateCount == 1 &&
+            (int)result["appliedCount"] == 1 && (int)result["failedIndex"] == 1 &&
+            rows[0]["status"].Equals("succeeded") && rows[0]["dirtyState"].Equals("unknown") &&
+            rows[1]["status"].Equals("conflict"),
+            "A post-write document enumeration failure preserves the verified creation and blocks the next member");
+    }
+
     private void ApplyBatchReportsMemberDirtyState()
     {
         var member = BatchCreateArgs("POUs^Main", "Start", "method");
@@ -873,6 +900,7 @@ internal sealed class AutomationSourceChecks : IDisposable
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatch();
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchMembers();
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchMembersWithUnexplainedDirtyOwner();
+        using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchMembersWithUnverifiedPostWriteDirtyState();
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchReportsMemberDirtyState();
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchBindsExistingOwner();
         using (var fixture = new AutomationSourceChecks()) fixture.CreationApprovalExpiresBeforeSubmission();

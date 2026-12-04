@@ -1,5 +1,10 @@
 # Release Flow
 
+## Unreleased
+
+The Editor catalog (`engineering-editor-catalog.json`) contains 17 tools
+with the addition of `plc_source_apply_batch`.
+
 ## Engineering 0.7.0 catalog verification
 
 The release builder generates four catalogs and compares them to the tools
@@ -9,7 +14,7 @@ served by the corresponding child processes over a synthetic host pipe.
 | --- | --- | ---: |
 | Analysis | `engineering-analysis-catalog.json` | 6 |
 | Build | `engineering-catalog.json` | 11 |
-| Editor | `engineering-editor-catalog.json` | 17 |
+| Editor | `engineering-editor-catalog.json` | 16 |
 | Debug | `engineering-debug-catalog.json` | 20 |
 
 Build from the clean, merged commit with `scripts/Build-EngineeringRelease.ps1`.
@@ -33,7 +38,7 @@ solution-relative project path.
 | Profile | Catalog asset | Tools |
 | --- | --- | ---: |
 | Build | `engineering-catalog.json` | 9 |
-| Editor | `engineering-editor-catalog.json` | 17 |
+| Editor | `engineering-editor-catalog.json` | 16 |
 | Debug | `engineering-debug-catalog.json` | 15 |
 
 Pin the schema 2 receipt and each downloaded asset from the
@@ -74,7 +79,7 @@ synthetic Windows named pipe.
 | Owned child flag | Catalog asset | Tools |
 | --- | --- | --- |
 | `--host-bootstrap-stdin` | `engineering-catalog.json` | 9 build, session and diagnostic tools |
-| `--host-editor-bootstrap-stdin` | `engineering-editor-catalog.json` | 17 tools including source operations |
+| `--host-editor-bootstrap-stdin` | `engineering-editor-catalog.json` | 16 tools including source operations |
 | `--host-debug-bootstrap-stdin` | `engineering-debug-catalog.json` | 11 tools including read-only PLC observations |
 
 Pin the schema 2 receipt and each downloaded asset from the

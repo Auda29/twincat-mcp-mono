@@ -204,15 +204,23 @@ describe("explicit live engineering tools", () => {
     { label: "wrong operation ID", status: "succeeded", modify: (r: Record<string, unknown>) => ({ ...r, batchOperationId: targetOperationId }) },
     { label: "wrong total", status: "succeeded", modify: (r: Record<string, unknown>) => ({ ...r, totalCount: 1 }) },
     { label: "zero journal ID", status: "succeeded", row: { journalOperationId: "00000000-0000-0000-0000-000000000000" } },
+    { label: "wrong baseline digest", status: "succeeded", row: { baselineDigest: "d".repeat(64) } },
+    { label: "wrong proposed digest", status: "succeeded", row: { proposedDigest: "d".repeat(64) } },
     { label: "wrong index", status: "succeeded", row: { index: 1 } },
     { label: "wrong operation", status: "succeeded", row: { op: "create" } },
+    { label: "wrong creation path", status: "succeeded", creation: { targetPath: "POUs^FB_Other" } },
+    { label: "wrong creation kind", status: "succeeded", creation: { kind: "prg" } },
     { label: "invalid applied count", status: "conflict", modify: (r: Record<string, unknown>) => ({ ...r, appliedCount: 0 }) },
     { label: "invalid failed index", status: "refused", modify: (r: Record<string, unknown>) => ({ ...r, failedIndex: null }) },
     { label: "invalid row status", status: "unsupported", row: { status: "running" } },
     { label: "full receipt", status: "succeeded", valid: true },
     { label: "partial receipt", status: "conflict", valid: true },
+    { label: "partial receipt with unknown outcome", status: "unknown", valid: true },
     { label: "refusal without receipt", status: "refused", valid: true, modify: () => null },
-  ])("validates the batch response with $label", async ({ status, modify, row, valid }) => {
+    { label: "conflict without receipt", status: "conflict", valid: true, modify: () => undefined },
+    { label: "unsupported without receipt", status: "unsupported", valid: true, modify: () => undefined },
+    { label: "running status", status: "running", modify: () => undefined },
+  ])("validates the batch response with $label", async ({ status, modify, row, creation, valid }) => {
     const operations = [
       { op: "edit", previewId: targetOperationId, baselineDigest: "a".repeat(64),
         proposedDigest: "b".repeat(64), projectRevision: "c".repeat(64) },
@@ -224,8 +232,9 @@ describe("explicit live engineering tools", () => {
         batchOperationId: request.operationId, totalCount: 2, appliedCount: succeeded ? 2 : 1,
         failedIndex: succeeded ? null : 1,
         results: [
-          { index: 0, op: "edit", status: "succeeded", journalOperationId: targetOperationId, ...row },
-          { index: 1, op: "create", status },
+          { index: 0, op: "edit", status: "succeeded", previewId: targetOperationId, journalOperationId: targetOperationId,
+            baselineDigest: operations[0]!.baselineDigest, proposedDigest: operations[0]!.proposedDigest, ...row },
+          { index: 1, op: "create", status, targetPath: "POUs^FB_Helper", kind: "fb", ...creation },
         ],
       };
       return {
@@ -239,6 +248,40 @@ describe("explicit live engineering tools", () => {
     const sent = JSON.parse(dispatch.mock.calls[0]![0]);
     expect(response).toMatchObject({ status: valid ? status : "unknown", operationId: sent.operationId });
     if (!valid) expect(response).toMatchObject({ error: expect.stringContaining("do not retry") });
+  });
+
+  it.each([
+    { label: "valid receipt", valid: true },
+    { label: "swapped previews", swap: true },
+    { label: "a disconnected baseline", baselineDigest: "a".repeat(64) },
+    { label: "a malformed proposed digest", proposedDigest: "invalid" },
+  ])("validates a chained XML batch with $label", async ({ valid, swap, baselineDigest, proposedDigest }) => {
+    const approval = { baselineDigest: "a".repeat(64), projectRevision: "c".repeat(64) };
+    const secondPreviewId = "2bfde713-60d4-404f-8ae4-fb238f10aa46";
+    const operations = [
+      { op: "edit", previewId: targetOperationId, proposedDigest: "b".repeat(64), ...approval },
+      { op: "edit", previewId: secondPreviewId, proposedDigest: "d".repeat(64), ...approval },
+    ];
+    const { dispatch, tool } = setup(request => ({
+      protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId, status: "succeeded",
+      provenance: {}, result: {
+        batchOperationId: request.operationId, totalCount: 2, appliedCount: 2, failedIndex: null,
+        results: [
+          { index: 0, op: "edit", status: "succeeded", previewId: swap ? secondPreviewId : targetOperationId,
+            journalOperationId: "6690f643-ec71-46eb-a455-5df3a935fccf", source: "liveBuffer",
+            objectId: "C:\\fixture\\Main.TcPOU|eb32662b-bd4d-4822-a760-3698501cf9e1|Main",
+            baselineDigest: approval.baselineDigest, proposedDigest: "b".repeat(64) },
+          { index: 1, op: "edit", status: "succeeded", previewId: swap ? targetOperationId : secondPreviewId,
+            journalOperationId: "ced0ba4b-b1b4-45eb-9748-a902fe983738", source: "liveBuffer",
+            objectId: "C:\\fixture\\Main.TcPOU|eb32662b-bd4d-4822-a760-3698501cf9e1|Main",
+            baselineDigest: baselineDigest ?? "b".repeat(64), proposedDigest: proposedDigest ?? "e".repeat(64) },
+        ],
+      },
+    }));
+    const response = await tool("plc_source_apply_batch").execute({ operations });
+    const sent = JSON.parse(dispatch.mock.calls[0]![0]);
+    expect(response).toMatchObject({ status: valid ? "succeeded" : "unknown", operationId: sent.operationId });
+    if (!valid) expect(response).not.toHaveProperty("result");
   });
 
   it("supports 65536-unit source text and expanded before/after JSON while maintaining a response cap", async () => {

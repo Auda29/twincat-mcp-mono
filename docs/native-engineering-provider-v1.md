@@ -14,7 +14,7 @@ All four Assistant-owned profiles share the stdin bootstrap and authenticated
 pipe. Analysis (`--host-analysis-bootstrap-stdin`) exposes six read-only
 session, project association, source and IDE snapshot tools. Build
 (`--host-bootstrap-stdin`) adds `plc_build_project` and four build-operation
-tools. Editor (`--host-editor-bootstrap-stdin`) adds these five tools to Build.
+tools. Editor (`--host-editor-bootstrap-stdin`) adds these six tools to Build.
 
 - `plc_source_preview`
 - `plc_source_apply`

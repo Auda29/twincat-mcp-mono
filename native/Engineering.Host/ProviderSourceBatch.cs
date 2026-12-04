@@ -191,7 +191,9 @@ namespace TwinCatMcp.Engineering.Host
                                 baseline = priorOwner;
                             result = automationEditor.CreateBatchItem(creation, baseline, authorized, item.CaptureCreatedOwner, out var owner);
                             if (creation.IsMember) item.DirtyState = SourceResultField(result, "dirtyState") ?? "unknown";
-                            if (owner != null) createdOwners[creation.IsMember ? creation.ParentPath : creation.TargetPath] = owner;
+                            // A null post-image supersedes earlier evidence for this owner.
+                            if (item.CaptureCreatedOwner && result.Status == "succeeded")
+                                createdOwners[creation.IsMember ? creation.ParentPath : creation.TargetPath] = owner;
                         }
                         else
                         {

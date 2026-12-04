@@ -24,7 +24,15 @@ namespace EnvDTE
     internal sealed class Collection : Projects, Documents
     {
         internal readonly List<object> Values = new List<object>();
-        public int Count => Values.Count;
+        internal Action BeforeCount;
+        public int Count
+        {
+            get
+            {
+                BeforeCount?.Invoke();
+                return Values.Count;
+            }
+        }
         public object Item(object index) => Values[(int)index - 1];
     }
 

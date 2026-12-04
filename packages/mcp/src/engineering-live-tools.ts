@@ -136,17 +136,31 @@ const responseSchema = z.object({
   diagnostics: z.array(z.unknown()).max(100).optional(),
 }).passthrough();
 
+const batchReceiptRow = z.object({
+  index: z.number().int(),
+  status: z.enum(["succeeded", "conflict", "refused", "unsupported", "unknown", "skipped"]),
+});
 const batchReceiptSchema = z.object({
   batchOperationId: z.string(),
   totalCount: z.number().int(),
   appliedCount: z.number().int().nonnegative(),
   failedIndex: z.number().int().nonnegative().nullable(),
-  results: z.array(z.object({
-    index: z.number().int(),
-    op: z.enum(["edit", "create"]),
-    status: z.enum(["succeeded", "conflict", "refused", "unsupported", "skipped"]),
-    journalOperationId: uuid.nullish(),
-  })).max(20),
+  results: z.array(z.discriminatedUnion("op", [
+    batchReceiptRow.extend({
+      op: z.literal("edit"),
+      previewId: z.string(),
+      journalOperationId: uuid.nullish(),
+      baselineDigest: digest.optional(),
+      proposedDigest: digest.optional(),
+      source: z.string().optional(),
+      objectId: z.string().optional(),
+    }),
+    batchReceiptRow.extend({
+      op: z.literal("create"),
+      targetPath: z.string(),
+      kind: createFields.shape.kind,
+    }),
+  ])).max(20),
 });
 
 function validateBatchReceipt(
@@ -155,8 +169,10 @@ function validateBatchReceipt(
   submitted: z.infer<typeof applyBatchInput>["operations"],
 ): void {
   const { status, result } = response;
+  if (!["succeeded", "conflict", "refused", "unsupported", "unknown"].includes(status))
+    throw new Error("Unexpected synchronous batch status");
   const succeeded = status === "succeeded";
-  if (!succeeded && (result == null || !["conflict", "refused", "unsupported"].includes(status))) return;
+  if (!succeeded && result == null) return;
 
   const receipt = batchReceiptSchema.parse(result);
   const total = submitted.length;
@@ -165,11 +181,30 @@ function validateBatchReceipt(
       (succeeded ? applied !== total || receipt.failedIndex !== null : applied >= total || receipt.failedIndex !== applied))
     throw new Error("Batch receipt binding or counts mismatch");
 
+  const xmlPostImages = new Map<string, string>();
   for (const [index, row] of receipt.results.entries()) {
+    const operation = submitted[index]!;
     const expectedStatus = index < applied ? "succeeded" : index === applied ? status : "skipped";
-    if (row.index !== index || row.op !== submitted[index]?.op || row.status !== expectedStatus ||
-        (row.op === "edit" && row.status === "succeeded" && row.journalOperationId == null))
+    if (row.index !== index || row.status !== expectedStatus || row.op !== operation.op)
       throw new Error("Batch receipt row mismatch");
+
+    if (row.op === "create" && operation.op === "create") {
+      if (row.targetPath !== operation.parentPath + "^" + operation.name || row.kind !== operation.kind)
+        throw new Error("Batch creation receipt mismatch");
+    } else if (row.op === "edit" && operation.op === "edit") {
+      if (row.previewId !== operation.previewId) throw new Error("Batch edit preview mismatch");
+      if (row.status !== "succeeded") continue;
+      if (row.journalOperationId == null) throw new Error("Missing batch edit journal");
+
+      // XML object IDs start with the physical file. Later edits to that file
+      // report whole-buffer hashes based on the preceding edit's post-image.
+      const file = row.source === "liveBuffer" ? row.objectId?.split("|", 1)[0]?.toLowerCase() : undefined;
+      const predecessor = file ? xmlPostImages.get(file) : undefined;
+      if ((row.baselineDigest !== undefined && row.baselineDigest !== (predecessor ?? operation.baselineDigest)) ||
+          (predecessor === undefined && row.proposedDigest !== undefined && row.proposedDigest !== operation.proposedDigest))
+        throw new Error("Batch edit receipt digest mismatch");
+      if (file) xmlPostImages.set(file, row.proposedDigest ?? operation.proposedDigest);
+    }
   }
 }
 
