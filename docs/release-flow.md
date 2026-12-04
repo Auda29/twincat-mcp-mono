@@ -1,11 +1,29 @@
 # Release Flow
 
-## Unreleased
+## Engineering 0.8.0 catalog verification
 
 The Editor catalog (`engineering-editor-catalog.json`) contains 17 tools
-with the addition of `plc_source_apply_batch`.
+with the addition of `plc_source_apply_batch`. The release builder generates
+four catalogs and compares them to the tools served by the corresponding child
+processes over a synthetic host pipe.
 
-## Engineering 0.7.0 catalog verification
+| Profile | Catalog asset | Tools |
+| --- | --- | ---: |
+| Analysis | `engineering-analysis-catalog.json` | 6 |
+| Build | `engineering-catalog.json` | 11 |
+| Editor | `engineering-editor-catalog.json` | 17 |
+| Debug | `engineering-debug-catalog.json` | 20 |
+
+Build from the clean, merged commit with `scripts/Build-EngineeringRelease.ps1`.
+The builder hashes `git archive --format=tar <release-commit> native/Engineering.Host`
+for `receipt.module.sourceTreeSha256`. Reproduce that hash using the exact
+`sourceCommit` recorded in the receipt.
+
+Pin the schema 2 receipt and each downloaded asset from the
+[0.8.0 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.8.0).
+Record the assembled Core/MCP runtime audit in the release notes.
+
+## Historical Engineering 0.7.0 catalog verification
 
 The release builder generates four catalogs and compares them to the tools
 served by the corresponding child processes over a synthetic host pipe.

@@ -12,7 +12,18 @@ The packages share one TypeScript workspace and one ADS domain layer. Protocol
 adapters stay thin: Pi owns lifecycle hooks and context injection, MCP owns MCP
 tool registration and stdio transport, and the core owns ADS operations.
 
-## Engineering 0.7.0
+## Engineering 0.8.0
+
+The Editor profile adds `plc_source_apply_batch` (`source.applyBatch`) to stage
+up to 20 Structured Text edits and new PLC object creations behind one native
+consolidated approval dialog, with chained same-file edits, stop-on-first-failure
+execution, and per-edit undo journals.
+
+Use the [Engineering 0.8.0 release](https://github.com/Auda29/twincat-mcp-mono/releases/tag/engineering-v0.8.0)
+and verify the schema 2 receipt and downloaded assets. The Analysis, Build,
+Editor, and Debug catalogs contain 6, 11, 17, and 20 tools respectively.
+
+## Historical Engineering 0.7.0
 
 The read-only `plc_find_references` and `plc_get_call_hierarchy` tools analyze
 saved TwinCAT Structured Text. Results identify binding confidence and report
