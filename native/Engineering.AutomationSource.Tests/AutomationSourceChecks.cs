@@ -691,6 +691,8 @@ internal sealed class AutomationSourceChecks : IDisposable
         var create = BatchCreateArgs("POUs", "FB_Helper", "fb");
         create["declarationText"] = "FUNCTION_BLOCK FB_Helper\r\nVAR\r\nEND_VAR";
         var createMethod = BatchCreateArgs("POUs^FB_Helper", "Start", "method");
+        documents.Values.Add(new OpenDocument { FullName = Path.Combine(pous.PhysicalFile, "FB_Helper.TcPOU"),
+            Saved = false, LiveText = "FUNCTION_BLOCK FB_Helper\nVAR\nEND_VAR" });
         object[] operations = { create, createMethod, EditItem(declaration), EditItem(implementation) };
 
         Status(Batch(EditItem(declaration), EditItem(declaration)), "refused", "duplicate_batch_preview");
@@ -729,10 +731,12 @@ internal sealed class AutomationSourceChecks : IDisposable
         string expectedReview = serializer.Serialize(new object[] {
             new { index = 0, op = "create", targetPath = "POUs^FB_Helper", parentPath = "POUs", name = "FB_Helper", kind = "fb",
                 returnType = (string)null, access = (string)null, createGet = false, createSet = false,
-                declarationText = "FUNCTION_BLOCK FB_Helper\nVAR\nEND_VAR", implementationText = (string)null },
+                declarationText = "FUNCTION_BLOCK FB_Helper\nVAR\nEND_VAR", implementationText = (string)null,
+                baselineDigest = (string)null, parentBatchIndex = (int?)null },
             new { index = 1, op = "create", targetPath = "POUs^FB_Helper^Start", parentPath = "POUs^FB_Helper", name = "Start", kind = "method",
                 returnType = (string)null, access = "PUBLIC", createGet = false, createSet = false,
-                declarationText = (string)null, implementationText = (string)null },
+                declarationText = (string)null, implementationText = (string)null,
+                baselineDigest = (string)null, parentBatchIndex = 0 },
             new { index = 2, op = "edit", previewId = declaration["previewOperationId"], objectId = mainId, section = "declaration",
                 source = "automationInterface", baselineDigest = declaration["baselineDigest"], proposedDigest = declaration["proposedDigest"],
                 projectRevision = declaration["projectRevision"], beforeText = declaration["beforeText"], proposedText = declaration["proposedText"] },
@@ -741,10 +745,10 @@ internal sealed class AutomationSourceChecks : IDisposable
                 projectRevision = implementation["projectRevision"], beforeText = implementation["beforeText"], proposedText = implementation["proposedText"] }
         });
         string expectedBaseline = serializer.Serialize(new[] {
-            new { index = 0, op = "create", target = "POUs^FB_Helper", baselineDigest = (string)null },
-            new { index = 1, op = "create", target = "POUs^FB_Helper^Start", baselineDigest = (string)null },
-            new { index = 2, op = "edit", target = mainId, baselineDigest = (string)declaration["baselineDigest"] },
-            new { index = 3, op = "edit", target = mainId, baselineDigest = (string)implementation["baselineDigest"] }
+            new { index = 0, op = "create", target = "POUs^FB_Helper", baselineDigest = (string)null, parentBatchIndex = (int?)null },
+            new { index = 1, op = "create", target = "POUs^FB_Helper^Start", baselineDigest = (string)null, parentBatchIndex = (int?)0 },
+            new { index = 2, op = "edit", target = mainId, baselineDigest = (string)declaration["baselineDigest"], parentBatchIndex = (int?)null },
+            new { index = 3, op = "edit", target = mainId, baselineDigest = (string)implementation["baselineDigest"], parentBatchIndex = (int?)null }
         });
         Expect(approval.Operation == "source.applyBatch" && approval.TargetObjectId == context.ProjectFile && approval.Section == "batch" &&
             approval.PreviewId == null && approval.JournalId == null && approval.BeforeText == "" && approval.ProposedText == expectedReview &&
@@ -774,6 +778,8 @@ internal sealed class AutomationSourceChecks : IDisposable
         var first = BatchCreateArgs("POUs^FB_Members", "Start", "method");
         first["implementationText"] = "a := 1;";
         var second = BatchCreateArgs("POUs^FB_Members", "Reset", "method");
+        documents.Values.Add(new OpenDocument { FullName = Path.Combine(pous.PhysicalFile, "FB_Members.TcPOU"),
+            Saved = false, LiveText = "FUNCTION_BLOCK FB_Members" });
         var response = Batch(parent, first, second);
         Status(response, "succeeded");
         var owner = pous.Children.Single(child => child.Name == "FB_Members");
@@ -783,6 +789,73 @@ internal sealed class AutomationSourceChecks : IDisposable
         onApproval = () => main.Impl = "changed outside the batch";
         Status(Batch(BatchCreateArgs("POUs^Main", "Late", "method")), "conflict", "creation_parent_changed");
         Expect(main.CreateCount == 0, "Member creation rechecks the approved owner baseline");
+    }
+
+    private void ApplyBatchMembersWithUnexplainedDirtyOwner()
+    {
+        documents.Values.Clear();
+        var first = BatchCreateArgs("POUs^Main", "Start", "method");
+        first["implementationText"] = "a := 1;";
+        var second = BatchCreateArgs("POUs^Main", "Reset", "method");
+
+        var response = Batch(first, second);
+        Status(response, "conflict", "unsaved_editor_changes");
+        var result = Result(response);
+        var rows = ((object[])result["results"]).Select(Map).ToArray();
+        Expect(dirtyPaths.Contains(main.PhysicalFile) && documents.Count == 0 &&
+            main.CreateCount == 1 && main.Children.All(child => child.Name != "Reset") &&
+            (int)result["appliedCount"] == 1 && (int)result["failedIndex"] == 1 &&
+            rows[0]["status"].Equals("succeeded") && rows[1]["status"].Equals("conflict"),
+            "A dirty owner with no unsaved document evidence blocks the second write");
+        Expect(rows[0]["dirtyState"].Equals("dirty") && result["dirtyState"].Equals("unknown"),
+            "The successful item reports dirty and the batch has mixed dirty-state evidence");
+
+        Clean();
+        var last = BatchCreateArgs("POUs^Main", "Finish", "method");
+        last["implementationText"] = "a := 2;";
+        response = Batch(last);
+        Status(response, "succeeded");
+        result = Result(response);
+        var row = Map(((object[])result["results"]).Single());
+        Expect(row["dirtyState"].Equals("dirty") && result["dirtyState"].Equals("dirty") &&
+            Map(response["provenance"])["dirtyState"].Equals("dirty"),
+            "Even the final member reports the observed post-write dirty state in the receipt and provenance");
+    }
+
+    private void ApplyBatchReportsMemberDirtyState()
+    {
+        var member = BatchCreateArgs("POUs^Main", "Start", "method");
+        member["implementationText"] = "a := 1;";
+        var response = Batch(member);
+        Status(response, "succeeded");
+        var result = Result(response);
+        var row = Map(((object[])result["results"]).Single());
+        Expect(row["dirtyState"].Equals("dirty") && result["dirtyState"].Equals("dirty") &&
+            Map(response["provenance"])["dirtyState"].Equals("dirty"),
+            "A standalone member creation reports the post-write owner state in its row, summary and provenance");
+    }
+
+    private void ApplyBatchBindsExistingOwner()
+    {
+        grant = false;
+        var member = BatchCreateArgs("POUs^Main", "Start", "method");
+        Status(Batch(member), "refused", "approval_required");
+        main.Impl = "a := 9;";
+        Status(Batch(member), "refused", "approval_required");
+        Expect(main.CreateCount == 0 && approvals[0].BaselineDigest != approvals[1].BaselineDigest,
+            "The batch baseline digest binds the staged owner contents");
+        foreach (var approval in approvals)
+        {
+            var review = Map(((object[])serializer.DeserializeObject(approval.ProposedText)).Single());
+            var digest = (string)review["baselineDigest"];
+            Expect(System.Text.RegularExpressions.Regex.IsMatch(digest, @"\A[0-9a-f]{64}\z") &&
+                review["parentBatchIndex"] == null, "An existing owner has a fingerprint and no predecessor index");
+            var baseline = serializer.Serialize(new[] {
+                new { index = 0, op = "create", target = "POUs^Main^Start", baselineDigest = digest, parentBatchIndex = (int?)null }
+            });
+            Expect(approval.BaselineDigest == Hash(baseline) && approval.ProposedDigest == Hash(approval.ProposedText),
+                "Both approval digests can be reconstructed from the existing-owner review");
+        }
     }
 
     public static int Main()
@@ -799,6 +872,9 @@ internal sealed class AutomationSourceChecks : IDisposable
         using (var fixture = new AutomationSourceChecks()) fixture.Create();
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatch();
         using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchMembers();
+        using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchMembersWithUnexplainedDirtyOwner();
+        using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchReportsMemberDirtyState();
+        using (var fixture = new AutomationSourceChecks()) fixture.ApplyBatchBindsExistingOwner();
         using (var fixture = new AutomationSourceChecks()) fixture.CreationApprovalExpiresBeforeSubmission();
         using (var fixture = new AutomationSourceChecks()) fixture.CreationDiskBoundary();
         using (var fixture = new AutomationSourceChecks(nestedProjectDirectory: true)) fixture.CaseSensitiveCreationBoundary();

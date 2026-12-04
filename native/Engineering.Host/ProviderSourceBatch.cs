@@ -15,6 +15,7 @@ namespace TwinCatMcp.Engineering.Host
         private sealed class BatchItem
         {
             internal int Index;
+            internal int? ParentBatchIndex;
             internal bool Automation, CaptureCreatedOwner;
             internal string Baseline, Proposed, DirtyState;
             internal SourcePolicy Policy;
@@ -74,6 +75,7 @@ namespace TwinCatMcp.Engineering.Host
                             if ((pending.Creation.Kind != "fb" && pending.Creation.Kind != "prg") ||
                                 pending.Creation.TargetPath != creation.ParentPath)
                                 return new SourceResult("refused", "invalid_creation_parent_kind");
+                            item.ParentBatchIndex = pending.Index;
                         }
                         else
                         {
@@ -81,7 +83,7 @@ namespace TwinCatMcp.Engineering.Host
                             if (preflight != null) return preflight;
                             if (!creation.IsMember && !newFiles.Add(item.CreationBaseline.Destination))
                                 return new SourceResult("refused", "duplicate_batch_target");
-                            item.DirtyState = creation.IsMember ? "clean" : null;
+                            item.Baseline = item.CreationBaseline.ParentDigest;
                         }
                         creations.Add(creation.TargetPath, item);
                         break;
@@ -109,7 +111,7 @@ namespace TwinCatMcp.Engineering.Host
                 return new SourceResult("refused", "source_batch_review_too_large");
             var baseline = json.Serialize(items.Select(item => new {
                 index = item.Index, op = item.Op, target = item.Creation?.TargetPath ?? item.Preview.ObjectId,
-                baselineDigest = item.Baseline
+                baselineDigest = item.Baseline, parentBatchIndex = item.ParentBatchIndex
             }).ToArray());
 
             if (!Authorized()) return new SourceResult("refused", "approval_expired");
@@ -159,7 +161,8 @@ namespace TwinCatMcp.Engineering.Host
                     beforeText = p.Before, proposedText = p.After };
             return new { index = item.Index, op = "create", targetPath = c.TargetPath, parentPath = c.ParentPath, name = c.Name,
                 kind = c.Kind, returnType = c.ReturnType, access = c.Access, createGet = c.CreateGet, createSet = c.CreateSet,
-                declarationText = c.Declaration, implementationText = c.Implementation };
+                declarationText = c.Declaration, implementationText = c.Implementation,
+                baselineDigest = item.Baseline, parentBatchIndex = item.ParentBatchIndex };
         }
 
         private SourceResult ExecuteSourceBatch(Guid operation, List<BatchItem> items, Func<bool> authorized)
@@ -187,6 +190,7 @@ namespace TwinCatMcp.Engineering.Host
                             if (creation.IsMember && createdOwners.TryGetValue(creation.ParentPath, out var priorOwner))
                                 baseline = priorOwner;
                             result = automationEditor.CreateBatchItem(creation, baseline, authorized, item.CaptureCreatedOwner, out var owner);
+                            if (creation.IsMember) item.DirtyState = SourceResultField(result, "dirtyState") ?? "unknown";
                             if (owner != null) createdOwners[creation.IsMember ? creation.ParentPath : creation.TargetPath] = owner;
                         }
                         else
@@ -251,6 +255,7 @@ namespace TwinCatMcp.Engineering.Host
                 row.Add("targetPath", item.Creation.TargetPath);
                 row.Add("kind", item.Creation.Kind);
                 row.Add("physicalFile", SourceResultField(result, "physicalFile"));
+                if (item.Creation.IsMember) row.Add("dirtyState", item.DirtyState ?? "unknown");
             }
             else
             {

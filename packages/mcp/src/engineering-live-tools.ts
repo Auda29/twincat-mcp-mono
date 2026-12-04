@@ -136,6 +136,43 @@ const responseSchema = z.object({
   diagnostics: z.array(z.unknown()).max(100).optional(),
 }).passthrough();
 
+const batchReceiptSchema = z.object({
+  batchOperationId: z.string(),
+  totalCount: z.number().int(),
+  appliedCount: z.number().int().nonnegative(),
+  failedIndex: z.number().int().nonnegative().nullable(),
+  results: z.array(z.object({
+    index: z.number().int(),
+    op: z.enum(["edit", "create"]),
+    status: z.enum(["succeeded", "conflict", "refused", "unsupported", "skipped"]),
+    journalOperationId: uuid.nullish(),
+  })).max(20),
+});
+
+function validateBatchReceipt(
+  response: z.infer<typeof responseSchema>,
+  operationId: string,
+  submitted: z.infer<typeof applyBatchInput>["operations"],
+): void {
+  const { status, result } = response;
+  const succeeded = status === "succeeded";
+  if (!succeeded && (result == null || !["conflict", "refused", "unsupported"].includes(status))) return;
+
+  const receipt = batchReceiptSchema.parse(result);
+  const total = submitted.length;
+  const applied = receipt.appliedCount;
+  if (receipt.batchOperationId !== operationId || receipt.totalCount !== total || receipt.results.length !== total ||
+      (succeeded ? applied !== total || receipt.failedIndex !== null : applied >= total || receipt.failedIndex !== applied))
+    throw new Error("Batch receipt binding or counts mismatch");
+
+  for (const [index, row] of receipt.results.entries()) {
+    const expectedStatus = index < applied ? "succeeded" : index === applied ? status : "skipped";
+    if (row.index !== index || row.op !== submitted[index]?.op || row.status !== expectedStatus ||
+        (row.op === "edit" && row.status === "succeeded" && row.journalOperationId == null))
+      throw new Error("Batch receipt row mismatch");
+  }
+}
+
 export type LiveEngineeringProfile = "analysis" | "build" | "editor" | "debug";
 
 /** Explicit live mode. The default file backend and its tools remain unchanged. */
@@ -172,6 +209,8 @@ export function createLiveEngineeringToolDefinitions(
       if (Buffer.byteLength(text, "utf8") > (sourceOperation || snapshotSchema ? 1024 : 512) * 1024) throw new Error("Oversized response");
       const response = responseSchema.parse(JSON.parse(text));
       if (response.sessionId !== sessionId || response.operationId !== operationId) throw new Error("Response binding mismatch");
+      if (operation === "source.applyBatch")
+        validateBatchReceipt(response, operationId, args.operations as z.infer<typeof applyBatchInput>["operations"]);
       const result = response.result;
       const resultObject = result !== null && typeof result === "object" && !Array.isArray(result)
         ? result as Record<string, unknown> : undefined;

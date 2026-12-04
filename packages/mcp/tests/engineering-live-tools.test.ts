@@ -198,6 +198,49 @@ describe("explicit live engineering tools", () => {
     expect(Date.parse(parsed.arguments.approvalExpiresUtc)).toBeLessThanOrEqual(Date.now() + 90_000);
   });
 
+  it.each([
+    { label: "missing result", status: "succeeded", modify: () => undefined },
+    { label: "empty result", status: "succeeded", modify: () => ({}) },
+    { label: "wrong operation ID", status: "succeeded", modify: (r: Record<string, unknown>) => ({ ...r, batchOperationId: targetOperationId }) },
+    { label: "wrong total", status: "succeeded", modify: (r: Record<string, unknown>) => ({ ...r, totalCount: 1 }) },
+    { label: "zero journal ID", status: "succeeded", row: { journalOperationId: "00000000-0000-0000-0000-000000000000" } },
+    { label: "wrong index", status: "succeeded", row: { index: 1 } },
+    { label: "wrong operation", status: "succeeded", row: { op: "create" } },
+    { label: "invalid applied count", status: "conflict", modify: (r: Record<string, unknown>) => ({ ...r, appliedCount: 0 }) },
+    { label: "invalid failed index", status: "refused", modify: (r: Record<string, unknown>) => ({ ...r, failedIndex: null }) },
+    { label: "invalid row status", status: "unsupported", row: { status: "running" } },
+    { label: "full receipt", status: "succeeded", valid: true },
+    { label: "partial receipt", status: "conflict", valid: true },
+    { label: "refusal without receipt", status: "refused", valid: true, modify: () => null },
+  ])("validates the batch response with $label", async ({ status, modify, row, valid }) => {
+    const operations = [
+      { op: "edit", previewId: targetOperationId, baselineDigest: "a".repeat(64),
+        proposedDigest: "b".repeat(64), projectRevision: "c".repeat(64) },
+      { op: "create", parentPath: "POUs", name: "FB_Helper", kind: "fb" },
+    ];
+    const { dispatch, tool } = setup((request) => {
+      const succeeded = status === "succeeded";
+      const receipt = {
+        batchOperationId: request.operationId, totalCount: 2, appliedCount: succeeded ? 2 : 1,
+        failedIndex: succeeded ? null : 1,
+        results: [
+          { index: 0, op: "edit", status: "succeeded", journalOperationId: targetOperationId, ...row },
+          { index: 1, op: "create", status },
+        ],
+      };
+      return {
+        protocolVersion: 1, sessionId: request.sessionId, operationId: request.operationId, status,
+        provenance: {}, result: modify ? modify(receipt) : receipt,
+      };
+    });
+
+    const response = await tool("plc_source_apply_batch").execute({ operations });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = JSON.parse(dispatch.mock.calls[0]![0]);
+    expect(response).toMatchObject({ status: valid ? status : "unknown", operationId: sent.operationId });
+    if (!valid) expect(response).toMatchObject({ error: expect.stringContaining("do not retry") });
+  });
+
   it("supports 65536-unit source text and expanded before/after JSON while maintaining a response cap", async () => {
     const value = "\u0001".repeat(65536);
     const { dispatch, tool } = setup((request) => ({

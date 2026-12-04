@@ -235,18 +235,21 @@ namespace TwinCatMcp.Engineering.Host
                 if (!ContextMatches() || (request.Declaration != null && GetText(target, "declaration") != request.Declaration) ||
                     (request.Implementation != null && GetText(target, "implementation") != request.Implementation)) return UnknownCreation();
                 if (target.TreePath != request.TargetPath || FindTarget(current.Root, target.ObjectId)?.Item != target.Item) return UnknownCreation();
+                var owner = target.Owner;
+                var state = captureOwner ? CaptureSource(owner, "declaration") : null;
+                if (state != null && request.IsMember && state.DigestWithoutSubtree(target.TreePath) != evidence.ParentDigest)
+                    return UnknownCreation();
+                var postDirty = captureOwner || (approve == null && request.IsMember) ? ObserveDirty(owner) : null;
+                if (!ContextMatches()) return UnknownCreation();
                 if (captureOwner)
                 {
-                    var owner = target.Owner;
-                    var state = CaptureSource(owner, "declaration");
-                    if (request.IsMember && state.DigestWithoutSubtree(target.TreePath) != evidence.ParentDigest)
-                        return UnknownCreation();
-                    var dirt = ObserveDirty(owner);
-                    if (!dirt.Verified || HasXmlBuffer(owner.PhysicalFile) || !ContextMatches()) return UnknownCreation();
+                    if (!postDirty.Verified || HasXmlBuffer(owner.PhysicalFile) || !ContextMatches()) return UnknownCreation();
                     postOwner = new CreationEvidence { ParentIdentity = owner.Item, MappingDigest = current.MappingDigest,
-                        ParentDigest = state.Digest, Destination = owner.PhysicalFile, Dirty = dirt };
+                        ParentDigest = state.Digest, Destination = owner.PhysicalFile, Dirty = postDirty };
                 }
-                return new SourceResult("succeeded", result: Describe(target, "fileWrittenProjectPendingSave"));
+                var receipt = Describe(target, "fileWrittenProjectPendingSave");
+                if (request.IsMember && postDirty != null) receipt["dirtyState"] = postDirty.Label;
+                return new SourceResult("succeeded", result: receipt);
             }
             catch (MixedLanguageOwnerException) { return submitted ? UnknownCreation() : new SourceResult("unsupported", MixedLanguageOwnerException.ErrorCode); }
             catch (PlcProjectAssociationException e) { return submitted ? UnknownCreation() : new SourceResult(e.Status, e.Code); }
@@ -524,7 +527,7 @@ namespace TwinCatMcp.Engineering.Host
                 // Only a preceding verified creation in this batch can authorize
                 // a dirty member owner. Match independent editor evidence as well.
                 if (HasXmlBuffer(parent.PhysicalFile) ||
-                    (!dirtyState.Clean && !(expected?.Dirty?.MatchesCreation(dirtyState) ?? false)))
+                    (!dirtyState.Clean && !(expected?.Dirty?.Matches(dirtyState) ?? false)))
                     throw new PlcProjectAssociationException("conflict", "unsaved_editor_changes");
             }
             else if (checkDestination) RequireAvailableFile(destination);
@@ -955,11 +958,6 @@ namespace TwinCatMcp.Engineering.Host
             internal bool Verified { get { return Unsaved != null && (HostDirty.HasValue || Unsaved.Length != 0); } }
             internal bool Clean { get { return HostDirty == false && Unsaved != null && Unsaved.Length == 0; } }
             internal string Label { get { return Clean ? "clean" : Verified ? "dirty" : "unknown"; } }
-            internal bool MatchesCreation(DirtyEvidence current)
-            {
-                return Matches(current) || (Verified && current.Verified && HostDirty.HasValue &&
-                    HostDirty == current.HostDirty && Unsaved.Length == 0 && current.Unsaved.Length == 0);
-            }
             internal bool Matches(DirtyEvidence current)
             {
                 return Verified && current.Verified && HostDirty == current.HostDirty && Unsaved.Length > 0 && Unsaved.Length == current.Unsaved.Length &&

@@ -580,14 +580,31 @@ The existing `ApprovalRequest` carries these values for native review:
   payload. `ProposedDigest` is the lowercase SHA-256 of those exact UTF-8 bytes.
 - `BaselineDigest` is the lowercase SHA-256 of the UTF-8 bytes of a second
   compact array. Each object has the keys `index`, `op`, `target`,
-  `baselineDigest` in that order. For an edit, `target` is its `objectId` and
-  the digest is the staged baseline digest. For a creation, `target` is its
-  `targetPath` and the digest is JSON null.
+  `baselineDigest`, `parentBatchIndex` in that order. Project the items from
+  `ProposedText` in the same order, using the edit's `objectId` or the creation's
+  `targetPath` as `target`. Copy `baselineDigest` from each item. Use JSON null for
+  an edit's `parentBatchIndex` and copy the creation's `parentBatchIndex` for a
+  create. Serialize with the same compact .NET `JavaScriptSerializer` encoding
+  as `ProposedText` (no indentation, trailing newline, or UTF-8 BOM).
+  For byte-for-byte reconstruction, strings use `\b`, `\t`, `\n`, `\f`,
+  `\r`, `\"` and `\\` for their corresponding characters. The serializer
+  emits lowercase `\uXXXX` escapes for the other U+0000 through U+001F controls and
+  for U+0026, U+0027, U+003C, U+003E, U+0085, U+2028 and U+2029. Other
+  characters, including forward slashes and ordinary non-ASCII text, are
+  emitted directly.
 
 | Item | Ordered keys in `ProposedText` |
 | --- | --- |
 | Edit | `index`, `op`, `previewId`, `objectId`, `section`, `source`, `baselineDigest`, `proposedDigest`, `projectRevision`, `beforeText`, `proposedText` |
-| Create | `index`, `op`, `targetPath`, `parentPath`, `name`, `kind`, `returnType`, `access`, `createGet`, `createSet`, `declarationText`, `implementationText` |
+| Create | `index`, `op`, `targetPath`, `parentPath`, `name`, `kind`, `returnType`, `access`, `createGet`, `createSet`, `declarationText`, `implementationText`, `baselineDigest`, `parentBatchIndex` |
+
+For a member of an existing owner, `baselineDigest` is the 64-character
+lowercase SHA-256 fingerprint of the owner source image captured during
+preflight and `parentBatchIndex` is JSON null. For a member whose owner is
+created by a preceding item, `baselineDigest` is JSON null and
+`parentBatchIndex` is the zero-based index of that owner's create item, even
+when another member of that owner precedes this one. For a top-level create,
+both values are JSON null. These keys are always present on create items.
 
 Edit text comes from the cached preview and `source` is `automationInterface`
 or `liveBuffer`. Creation fields contain the effective defaults. The provider
@@ -602,12 +619,22 @@ for each item. It stops at the first failure and reports each later item as
 ordered `results`. Source is `mixed` when the staged operations use both
 editor backends. Persistence summarizes the possible effects of successful
 and uncertain items. Dirty state summarizes the available source observations.
+A member-create row carries its post-creation owner `dirtyState` when observed,
+or `unknown` when unavailable. The batch result and provenance use those
+post-creation observations in their dirty-state summary. A later member can
+proceed under a dirty owner only if a nonempty snapshot of unsaved documents,
+including their readable text, matches the preceding post-creation observation.
 Only submitted edits get a `journalOperationId`. For chained XML edits, the
 receipt and journal digests describe the effective whole-buffer images. Roll
 back same-file edits in reverse execution order using their journal digests
 and project revisions. Creations have no edit journal. A partial batch leaves
 its successful prefix applied. Inspect live source after an `unknown` result
-and avoid resubmission.
+and avoid resubmission. MCP verifies the receipt's batch ID, counts, item
+indices and operations, and each successful edit's nonzero UUID journal ID.
+A partial receipt with status `conflict`, `refused`, or `unsupported` must have
+a successful prefix of length `appliedCount`, a matching failure at
+`failedIndex` and only skipped items after it. An invalid receipt yields
+`unknown` with the original operation ID.
 
 ### Open XML editor scope
 
